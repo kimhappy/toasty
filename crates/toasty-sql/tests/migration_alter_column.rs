@@ -940,3 +940,123 @@ fn alter_column_change_type_sqlite_skips_dropped_indices() {
         "expected a table recreation, got: {sql:#?}"
     );
 }
+
+#[test]
+fn change_primary_key_sqlite_recreates_table() {
+    // SQLite cannot alter a primary key in place, so adding `email` to the
+    // key rebuilds the table with the new key.
+    let from = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "email", Type::Text),
+            ],
+        )],
+    };
+    let mut email = make_column(0, 1, "email", Type::Text);
+    email.primary_key = true;
+    let to = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![make_column(0, 0, "id", Type::Integer(8)), email],
+        )],
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    assert_eq!(
+        sql,
+        vec![
+            "PRAGMA foreign_keys = OFF;",
+            "CREATE TABLE \"_toasty_new_users\" (\n    \"id\" INTEGER NOT NULL,\n    \"email\" TEXT NOT NULL,\n    PRIMARY KEY (\"id\", \"email\")\n);",
+            "INSERT INTO \"_toasty_new_users\" (\"id\", \"email\") SELECT \"id\", \"email\" FROM \"users\";",
+            "DROP TABLE \"users\";",
+            "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
+            "PRAGMA foreign_keys = ON;",
+        ]
+    );
+}
+
+#[test]
+fn rename_primary_key_column_sqlite_keeps_table() {
+    // Renaming a key column keeps the same key, so no rebuild is needed.
+    let from = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "email", Type::Text),
+            ],
+        )],
+    };
+    let to = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "user_id", Type::Integer(8)),
+                make_column(0, 1, "email", Type::Text),
+            ],
+        )],
+    };
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[0].id, to.tables[0].columns[0].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    assert_eq!(
+        sql,
+        vec!["ALTER TABLE \"users\" RENAME COLUMN \"id\" TO \"user_id\";"]
+    );
+}
+
+#[test]
+fn drop_primary_key_column_for_one_renamed_onto_its_name_sqlite_recreates_table() {
+    // `id` is dropped and `uuid` renamed to `id` to become the key. The key
+    // keeps its column name but now covers another column, so the table is
+    // rebuilt instead of dropping the key column in place.
+    let from = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "uuid", Type::Integer(8)),
+            ],
+        )],
+    };
+    let to = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![make_column(0, 0, "id", Type::Integer(8))],
+        )],
+    };
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[1].id, to.tables[0].columns[0].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    assert_eq!(
+        sql,
+        vec![
+            "PRAGMA foreign_keys = OFF;",
+            "CREATE TABLE \"_toasty_new_users\" (\n    \"id\" INTEGER NOT NULL,\n    PRIMARY KEY (\"id\")\n);",
+            "INSERT INTO \"_toasty_new_users\" (\"id\") SELECT \"uuid\" FROM \"users\";",
+            "DROP TABLE \"users\";",
+            "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
+            "PRAGMA foreign_keys = ON;",
+        ]
+    );
+}

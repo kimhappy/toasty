@@ -50,6 +50,23 @@ fn is_named_enum_type_only_change(
     )
 }
 
+/// Returns `true` if `item` changes a column's type, nullability or
+/// auto-increment in a way that needs column DDL, which SQLite only gets by
+/// rebuilding the table.
+fn changes_column_type(
+    item: &diff::Column<'_>,
+    capability: &Capability,
+    renamed_types: &HashSet<(&str, &str)>,
+) -> bool {
+    matches!(
+        item,
+        diff::Column::Alter { previous, next }
+            if AlterColumnChanges::from_diff(previous, next).has_type_change()
+                && !(capability.named_enum_types
+                    && is_named_enum_type_only_change(previous, next, renamed_types))
+    )
+}
+
 /// Generates the SQL [`Migration`] for a schema diff in the dialect named by
 /// `capability.sql`. PostgreSQL gets one batch; other dialects get breakpoint
 /// markers so drivers can execute one statement at a time.
@@ -206,23 +223,13 @@ impl<'a> MigrationStatement<'a> {
                     }
 
                     // Check if any column alteration requires table recreation
-                    // (e.g. SQLite can't alter column type/nullability/auto_increment)
+                    // (e.g. SQLite can't alter column type/nullability/auto_increment
+                    // or the primary key)
                     let needs_recreation = !capability.schema_mutations.alter_column_type
-                        && columns.iter().any(|item| {
-                            matches!(
-                                item,
-                                diff::Column::Alter {
-                                    previous: prev_col,
-                                    next: next_col
-                                } if AlterColumnChanges::from_diff(prev_col, next_col).has_type_change()
-                                    && !(capability.named_enum_types
-                                        && is_named_enum_type_only_change(
-                                            prev_col,
-                                            next_col,
-                                            &renamed_types,
-                                        ))
-                            )
-                        });
+                        && (schema_diff.primary_key_changed(previous, next)
+                            || columns
+                                .iter()
+                                .any(|item| changes_column_type(item, capability, &renamed_types)));
 
                     // Drop existing indices before changing columns because they may
                     // reference a column that is being removed or altered.

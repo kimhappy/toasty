@@ -18,8 +18,7 @@ use crate::schema::db;
 /// assert!(d.is_empty());
 /// ```
 pub struct Schema<'a> {
-    previous: &'a db::Schema,
-    next: &'a db::Schema,
+    cx: Context<'a>,
     tables: Vec<Table<'a>>,
 }
 
@@ -27,16 +26,13 @@ impl<'a> Schema<'a> {
     /// Computes the diff between two schemas, using the provided rename hints.
     pub fn from(from: &'a db::Schema, to: &'a db::Schema, rename_hints: &'a RenameHints) -> Self {
         let cx = Context::new(from, to, rename_hints);
-        Self {
-            previous: from,
-            next: to,
-            tables: Table::diff(&cx, &from.tables, &to.tables),
-        }
+        let tables = Table::diff(&cx, &from.tables, &to.tables);
+        Self { cx, tables }
     }
 
     /// Computes the enum type diff between the two schemas.
     pub fn types(&self) -> Vec<Type<'a>> {
-        Type::diff(self.previous, self.next)
+        Type::diff(self.previous(), self.next())
     }
 
     /// Returns the table-level diff.
@@ -49,13 +45,27 @@ impl<'a> Schema<'a> {
         self.tables.is_empty()
     }
 
+    /// Returns the column of the next schema that the column `id` of the
+    /// previous schema becomes, following renames, or `None` if it is dropped
+    /// along with or without its table.
+    pub fn next_column(&self, id: db::ColumnId) -> Option<&'a db::Column> {
+        self.cx.next_column(id)
+    }
+
+    /// Returns `true` if the primary key of `next` covers other columns, or
+    /// the same columns in another order, than the one of `previous`, the
+    /// table it was before the change, following renames.
+    pub fn primary_key_changed(&self, previous: &db::Table, next: &db::Table) -> bool {
+        self.cx.primary_key_changed(previous, next)
+    }
+
     /// Returns the schema before the change.
     pub fn previous(&self) -> &'a db::Schema {
-        self.previous
+        self.cx.previous
     }
 
     /// Returns the schema after the change.
     pub fn next(&self) -> &'a db::Schema {
-        self.next
+        self.cx.next
     }
 }

@@ -291,7 +291,8 @@ statement failure rolls the migration back. The migration generator
 emits SQLite-compatible DDL, with one important caveat:
 
 **SQLite cannot `ALTER COLUMN` a type.** Changing a column's type,
-nullability, or auto-increment status requires rebuilding the table.
+nullability, or auto-increment status, or the table's primary key,
+requires rebuilding the table.
 The migration generator handles this automatically with the standard
 six-step rebuild:
 
