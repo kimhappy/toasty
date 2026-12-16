@@ -304,6 +304,9 @@ six-step rebuild:
 5. `ALTER TABLE _toasty_new_<name> RENAME TO <name>`
 6. `PRAGMA foreign_keys = ON`
 
+Dropping the old table drops its indices with it, so every secondary
+index of the target schema is created again after the rebuild.
+
 The rebuild copies every row, so a column type change on a large
 table is proportional to the table size. Renaming a column on its
 own goes through `ALTER TABLE ... RENAME COLUMN` and does not

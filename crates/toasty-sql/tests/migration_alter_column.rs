@@ -1,7 +1,10 @@
 use toasty_core::{
     driver::Capability,
     schema::{
-        db::{Column, ColumnId, IndexId, PrimaryKey, Schema, Table, TableId, Type},
+        db::{
+            Column, ColumnId, Index, IndexColumn, IndexId, IndexOp, IndexScope, PrimaryKey, Schema,
+            Table, TableId, Type,
+        },
         diff,
     },
     stmt as core_stmt,
@@ -809,5 +812,131 @@ fn alter_column_rename_and_change_type_sqlite() {
             "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
             "PRAGMA foreign_keys = ON;",
         ]
+    );
+}
+
+fn make_index(table_id: usize, index: usize, name: &str, column: usize) -> Index {
+    Index {
+        id: IndexId {
+            table: TableId(table_id),
+            index,
+        },
+        name: name.to_string(),
+        on: TableId(table_id),
+        columns: vec![IndexColumn {
+            column: ColumnId {
+                table: TableId(table_id),
+                index: column,
+            },
+            op: IndexOp::Eq,
+            scope: IndexScope::Local,
+        }],
+        unique: false,
+        primary_key: false,
+    }
+}
+
+#[test]
+fn alter_column_change_type_sqlite_recreates_unchanged_indices() {
+    // Recreating the table drops its indices, so the unchanged index on
+    // `email` must be created again on the new table.
+    let mut from_table = make_table(
+        0,
+        "users",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "value", Type::Integer(4)),
+            make_column(0, 2, "email", Type::Text),
+        ],
+    );
+    from_table.indices = vec![make_index(0, 0, "idx_users_email", 2)];
+    let mut to_table = make_table(
+        0,
+        "users",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "value", Type::Text),
+            make_column(0, 2, "email", Type::Text),
+        ],
+    );
+    to_table.indices = vec![make_index(0, 0, "idx_users_email", 2)];
+
+    let from = Schema {
+        tables: vec![from_table],
+    };
+    let to = Schema {
+        tables: vec![to_table],
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    assert_eq!(
+        sql,
+        vec![
+            "PRAGMA foreign_keys = OFF;",
+            "CREATE TABLE \"_toasty_new_users\" (\n    \"id\" INTEGER NOT NULL,\n    \"value\" TEXT NOT NULL,\n    \"email\" TEXT NOT NULL,\n    PRIMARY KEY (\"id\")\n);",
+            "INSERT INTO \"_toasty_new_users\" (\"id\", \"value\", \"email\") SELECT \"id\", \"value\", \"email\" FROM \"users\";",
+            "DROP TABLE \"users\";",
+            "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
+            "PRAGMA foreign_keys = ON;",
+            "CREATE INDEX \"idx_users_email\" ON \"users\" (\"email\");",
+        ]
+    );
+}
+
+#[test]
+fn alter_column_change_type_sqlite_skips_dropped_indices() {
+    // An index dropped in the same migration is not created again on the
+    // recreated table; the one kept is.
+    let mut from_table = make_table(
+        0,
+        "users",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "value", Type::Integer(4)),
+            make_column(0, 2, "email", Type::Text),
+        ],
+    );
+    from_table.indices = vec![
+        make_index(0, 0, "idx_users_value", 1),
+        make_index(0, 1, "idx_users_email", 2),
+    ];
+    let mut to_table = make_table(
+        0,
+        "users",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "value", Type::Text),
+            make_column(0, 2, "email", Type::Text),
+        ],
+    );
+    to_table.indices = vec![make_index(0, 0, "idx_users_email", 2)];
+
+    let from = Schema {
+        tables: vec![from_table],
+    };
+    let to = Schema {
+        tables: vec![to_table],
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    let creates: Vec<&String> = sql
+        .iter()
+        .filter(|stmt| stmt.starts_with("CREATE INDEX"))
+        .collect();
+    assert_eq!(
+        creates,
+        vec!["CREATE INDEX \"idx_users_email\" ON \"users\" (\"email\");"]
+    );
+    assert!(
+        sql.iter().any(|stmt| stmt.starts_with("DROP TABLE")),
+        "expected a table recreation, got: {sql:#?}"
     );
 }

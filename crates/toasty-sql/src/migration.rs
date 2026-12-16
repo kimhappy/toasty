@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashSet};
 use toasty_core::{
     driver::{Capability, Dialect},
     schema::{
-        db::{Column, Migration, Schema, Table, TableId, Type, TypeEnum},
+        db::{Column, Index, Migration, Schema, Table, TableId, Type, TypeEnum},
         diff,
     },
 };
@@ -275,23 +275,29 @@ impl<'a> MigrationStatement<'a> {
                     }
 
                     // Create new indices after the column changes so they reference
-                    // the next schema's column definitions.
-                    for item in indices.iter() {
-                        match item {
-                            diff::Index::Create(index) => {
-                                result.push(Self::new(
-                                    Statement::create_index(index),
-                                    Cow::Borrowed(schema_diff.next()),
-                                ));
-                            }
-                            diff::Index::Alter { next, .. } => {
-                                result.push(Self::new(
-                                    Statement::create_index(next),
-                                    Cow::Borrowed(schema_diff.next()),
-                                ));
-                            }
-                            diff::Index::Drop(_) => {}
-                        }
+                    // the next schema's column definitions. Recreating the table
+                    // drops every index of the old table with it, so then all
+                    // secondary indices are created again, not only changed ones.
+                    let created: Vec<&Index> = if needs_recreation {
+                        next.indices
+                            .iter()
+                            .filter(|index| !index.primary_key)
+                            .collect()
+                    } else {
+                        indices
+                            .iter()
+                            .filter_map(|item| match item {
+                                diff::Index::Create(index)
+                                | diff::Index::Alter { next: index, .. } => Some(*index),
+                                diff::Index::Drop(_) => None,
+                            })
+                            .collect()
+                    };
+                    for index in created {
+                        result.push(Self::new(
+                            Statement::create_index(index),
+                            Cow::Borrowed(schema_diff.next()),
+                        ));
                     }
                 }
             }
