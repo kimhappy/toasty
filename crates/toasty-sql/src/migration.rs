@@ -431,6 +431,8 @@ impl<'a> MigrationStatement<'a> {
                             ));
                         }
                     }
+                    // Dropped once the table changes no longer reference it.
+                    diff::Type::Drop(_) => {}
                 }
             }
         }
@@ -577,6 +579,18 @@ impl<'a> MigrationStatement<'a> {
                 }
             }
         }
+
+        if capability.named_enum_types {
+            for item in types_diff.iter() {
+                if let diff::Type::Drop(ty) = item {
+                    result.push(Self::new(
+                        Statement::drop_type(ty.name.as_deref().expect("named enum type")),
+                        Cow::Borrowed(schema_diff.next()),
+                    ));
+                }
+            }
+        }
+
         result
     }
 

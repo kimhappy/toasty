@@ -683,3 +683,103 @@ fn add_variant_sqlite() {
         "got: {create}"
     );
 }
+
+// --- PostgreSQL: DROP TYPE once nothing uses it ---
+
+fn tasks_with_status(status: Option<Type>) -> Schema {
+    let mut columns = vec![make_column(0, 0, "id", Type::Integer(8))];
+    columns.extend(status.map(|ty| make_column(0, 1, "status", ty)));
+    Schema {
+        tables: vec![make_table(0, "tasks", columns)],
+    }
+}
+
+#[test]
+fn drop_enum_column_drops_type_postgresql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(None);
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"tasks\" DROP COLUMN \"status\";",
+            "DROP TYPE \"status\";",
+        ]
+    );
+}
+
+#[test]
+fn drop_table_drops_enum_type_postgresql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = Schema::default();
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        ["DROP TABLE \"tasks\";", "DROP TYPE \"status\";"]
+    );
+}
+
+#[test]
+fn drop_enum_types_in_declaration_order_postgresql() {
+    let names = ["priority", "status", "kind", "area", "tier"];
+    let mut columns = vec![make_column(0, 0, "id", Type::Integer(8))];
+    columns.extend(names.iter().enumerate().map(|(index, name)| {
+        make_column(0, index + 1, name, Type::Enum(make_enum_type(name, &["a"])))
+    }));
+    let from = Schema {
+        tables: vec![make_table(0, "tasks", columns)],
+    };
+    let to = Schema::default();
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    let drops: Vec<_> = names
+        .iter()
+        .map(|name| format!("DROP TYPE \"{name}\";"))
+        .collect();
+
+    assert_eq!(serialize_migration(&stmts, "postgresql")[1..], drops[..]);
+}
+
+#[test]
+fn replace_enum_type_drops_previous_type_postgresql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type("state", &["x"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "CREATE TYPE \"state\" AS ENUM ('x');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"state\" USING \"status\"::TEXT::\"state\";",
+            "DROP TYPE \"status\";",
+        ]
+    );
+}
+
+#[test]
+fn drop_enum_column_without_named_types_mysql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(None);
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        ["ALTER TABLE `tasks` DROP COLUMN `status`;"]
+    );
+}

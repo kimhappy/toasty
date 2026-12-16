@@ -37,6 +37,9 @@ pub use drop_index::DropIndex;
 mod drop_table;
 pub use drop_table::DropTable;
 
+mod drop_type;
+pub use drop_type::DropType;
+
 mod ident;
 pub use ident::Ident;
 
@@ -91,6 +94,8 @@ pub enum Statement {
     DropTable(DropTable),
     /// Drop an index.
     DropIndex(DropIndex),
+    /// Drop a type.
+    DropType(DropType),
     /// A SQLite PRAGMA statement.
     Pragma(Pragma),
     /// Rename an index.

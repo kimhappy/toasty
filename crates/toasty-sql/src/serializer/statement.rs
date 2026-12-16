@@ -417,6 +417,12 @@ impl ToSql for &stmt::RenameType {
     }
 }
 
+impl ToSql for &stmt::DropType {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        fmt!(f, "DROP TYPE " Ident(&self.type_name));
+    }
+}
+
 impl ToSql for &stmt::Delete {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
         assert!(self.returning.is_none());
@@ -817,6 +823,7 @@ impl ToSql for &stmt::Statement {
             stmt::Statement::DropColumn(stmt) => stmt.to_sql(f),
             stmt::Statement::DropIndex(stmt) => stmt.to_sql(f),
             stmt::Statement::DropTable(stmt) => stmt.to_sql(f),
+            stmt::Statement::DropType(stmt) => stmt.to_sql(f),
             stmt::Statement::Pragma(stmt) => stmt.to_sql(f),
             stmt::Statement::RenameIndex(stmt) => stmt.to_sql(f),
             stmt::Statement::RenameType(stmt) => stmt.to_sql(f),
