@@ -567,3 +567,43 @@ fn index_column_renamed_onto_a_dropped_name_is_a_change() {
     assert_eq!(d.len(), 1);
     assert!(matches!(d[0], diff::Index::Alter { .. }));
 }
+
+#[test]
+fn index_turning_into_the_key_is_dropped_and_back_is_created() {
+    let columns = vec![make_column(0, 0, "id")];
+    let unique = make_index(
+        0,
+        0,
+        "idx_id",
+        vec![(0, IndexOp::Eq, IndexScope::Local)],
+        true,
+    );
+    let key = Index {
+        primary_key: true,
+        ..unique.clone()
+    };
+    let with_unique = make_schema_with_indices(0, columns.clone(), vec![unique]);
+    let with_key = make_schema_with_indices(0, columns, vec![key]);
+
+    let diff_indices = |from: &Schema, to: &Schema, hints: &diff::RenameHints| {
+        let cx = diff::Context::new(from, to, hints);
+        diff::Index::diff(&cx, &from.tables[0].indices, &to.tables[0].indices)
+            .iter()
+            .map(|change| match change {
+                diff::Index::Create(_) => "create",
+                diff::Index::Drop(_) => "drop",
+                diff::Index::Alter { .. } => "alter",
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let by_name = diff::RenameHints::new();
+    let mut by_hint = diff::RenameHints::new();
+    let id = with_key.tables[0].indices[0].id;
+    by_hint.add_index_hint(id, id);
+    for hints in [by_name, by_hint] {
+        assert_eq!(diff_indices(&with_unique, &with_key, &hints), ["drop"]);
+        assert_eq!(diff_indices(&with_key, &with_unique, &hints), ["create"]);
+        assert!(diff_indices(&with_key, &with_key, &hints).is_empty());
+    }
+}

@@ -1,7 +1,7 @@
 use super::Context;
 use crate::schema::db;
 
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashSet;
 
 /// A single column-level change between two table versions.
 ///
@@ -52,18 +52,9 @@ impl<'a> Column<'a> {
 
         let mut changes = vec![];
         let mut add_ids: HashSet<_> = next.iter().map(|next| next.id).collect();
-        let next_map = HashMap::<&str, &'a db::Column>::from_iter(
-            next.iter()
-                .filter(|to| !cx.rename_hints().is_column_target(to.id))
-                .map(|to| (to.name.as_str(), to)),
-        );
 
         for previous in previous {
-            let next = if let Some(next_id) = cx.rename_hints().get_column(previous.id) {
-                cx.next().column(next_id)
-            } else if let Some(next) = next_map.get(previous.name.as_str()) {
-                next
-            } else {
+            let Some(next) = cx.next_column(previous.id) else {
                 changes.push(Self::Drop(previous));
                 continue;
             };

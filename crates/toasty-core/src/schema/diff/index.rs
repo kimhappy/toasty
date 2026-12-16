@@ -3,7 +3,7 @@ use crate::schema::db;
 
 use hashbrown::{HashMap, HashSet};
 
-/// A single index-level change between two table versions.
+/// A single secondary index change between two table versions.
 ///
 /// Computed by [`Index::diff`].
 pub enum Index<'a> {
@@ -21,7 +21,10 @@ pub enum Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    /// Computes the diff between two index slices.
+    /// Computes the diff between the secondary indices of two index slices.
+    /// Primary key indices belong to their table's key and are skipped, so an
+    /// index that becomes the key is dropped, and one that stops being the
+    /// key is created.
     ///
     /// Uses [`Context`] to resolve rename hints for both indices and columns.
     /// Indices matched by rename hint, or else by name unless a hint renames
@@ -44,7 +47,6 @@ impl<'a> Index<'a> {
             if previous.name != next.name
                 || previous.columns.len() != next.columns.len()
                 || previous.unique != next.unique
-                || previous.primary_key != next.primary_key
             {
                 return true;
             }
@@ -54,17 +56,10 @@ impl<'a> Index<'a> {
                     return true;
                 }
 
-                let columns_match =
-                    if let Some(renamed_to) = cx.rename_hints().get_column(previous_col.column) {
-                        renamed_to == next_col.column
-                    } else {
-                        let previous_column = cx.previous().column(previous_col.column);
-                        let next_column = cx.next().column(next_col.column);
-                        previous_column.name == next_column.name
-                            && !cx.rename_hints().is_column_target(next_col.column)
-                    };
-
-                if !columns_match {
+                if cx
+                    .next_column(previous_col.column)
+                    .is_none_or(|column| column.id != next_col.column)
+                {
                     return true;
                 }
             }
@@ -73,19 +68,21 @@ impl<'a> Index<'a> {
         }
 
         let mut changes = vec![];
-        let mut create_ids: HashSet<_> = next.iter().map(|to| to.id).collect();
+        let secondary = |index: &&'a db::Index| !index.primary_key;
+        let mut create_ids: HashSet<_> = next.iter().filter(secondary).map(|to| to.id).collect();
         let next_map = HashMap::<&str, &'a db::Index>::from_iter(
             next.iter()
+                .filter(secondary)
                 .filter(|to| !cx.rename_hints().is_index_target(to.id))
                 .map(|to| (to.name.as_str(), to)),
         );
 
-        for previous in previous {
-            let next = if let Some(next_id) = cx.rename_hints().get_index(previous.id) {
-                cx.next().index(next_id)
-            } else if let Some(next) = next_map.get(previous.name.as_str()) {
-                next
-            } else {
+        for previous in previous.iter().filter(secondary) {
+            let next = match cx.rename_hints().get_index(previous.id) {
+                Some(next_id) => Some(cx.next().index(next_id)).filter(secondary),
+                None => next_map.get(previous.name.as_str()).copied(),
+            };
+            let Some(next) = next else {
                 changes.push(Self::Drop(previous));
                 continue;
             };

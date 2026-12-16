@@ -1,7 +1,10 @@
 use toasty_core::{
     driver::Capability,
     schema::{
-        db::{Column, ColumnId, IndexId, PrimaryKey, Schema, Table, TableId, Type},
+        db::{
+            Column, ColumnId, Index, IndexColumn, IndexId, IndexOp, IndexScope, PrimaryKey, Schema,
+            Table, TableId, Type,
+        },
         diff,
     },
     stmt as core_stmt,
@@ -200,4 +203,109 @@ fn rename_without_hint_is_drop_and_create() {
         sql[1],
         "CREATE TABLE \"accounts\" (\n    \"id\" INTEGER NOT NULL,\n    \"name\" TEXT NOT NULL,\n    PRIMARY KEY (\"id\")\n);"
     );
+}
+
+/// Adds the indices the schema builder derives for `id` (the primary key) and
+/// `name`, named after the table like the builder names them.
+fn with_builder_indices(mut table: Table) -> Table {
+    let index = |index: usize, column: usize, primary_key: bool| Index {
+        id: IndexId {
+            table: table.id,
+            index,
+        },
+        name: format!("index_{}_by_{}", table.name, table.columns[column].name),
+        on: table.id,
+        columns: vec![IndexColumn {
+            column: table.columns[column].id,
+            op: IndexOp::Eq,
+            scope: IndexScope::Local,
+        }],
+        unique: true,
+        primary_key,
+    };
+    table.indices = vec![index(0, 0, true), index(1, 1, false)];
+    table
+}
+
+#[test]
+fn rename_table_leaves_primary_key_index_alone() {
+    // The primary key index takes the new table's name, but it belongs to the
+    // table's PRIMARY KEY constraint rather than existing as a named index, so
+    // it must be neither dropped nor created.
+    let columns = || {
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "name", Type::Text),
+        ]
+    };
+    let from = Schema {
+        tables: vec![with_builder_indices(make_table(0, "users", columns()))],
+    };
+    let to = Schema {
+        tables: vec![with_builder_indices(make_table(0, "accounts", columns()))],
+    };
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_table_hint(TableId(0), TableId(0));
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        let sql = serialize_migration(&stmts, flavor);
+
+        assert_eq!(
+            sql,
+            [
+                "ALTER TABLE \"users\" RENAME TO \"accounts\";",
+                "DROP INDEX \"index_users_by_name\";",
+                "CREATE UNIQUE INDEX \"index_accounts_by_name\" ON \"accounts\" (\"name\");",
+            ],
+            "{flavor}"
+        );
+    }
+}
+
+#[test]
+fn rename_primary_key_column_leaves_primary_key_index_alone() {
+    let from = Schema {
+        tables: vec![with_builder_indices(make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "name", Type::Text),
+            ],
+        ))],
+    };
+    let to = Schema {
+        tables: vec![with_builder_indices(make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "user_id", Type::Integer(8)),
+                make_column(0, 1, "name", Type::Text),
+            ],
+        ))],
+    };
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[0].id, to.tables[0].columns[0].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        let sql = serialize_migration(&stmts, flavor);
+
+        assert_eq!(
+            sql,
+            ["ALTER TABLE \"users\" RENAME COLUMN \"id\" TO \"user_id\";"],
+            "{flavor}"
+        );
+    }
 }

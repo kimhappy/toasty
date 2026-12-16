@@ -63,7 +63,7 @@ fn collect_rename_hints(previous_schema: &Schema, schema: &Schema) -> Result<dif
     // remaining questions asked against the new one.
     loop {
         let diff = diff::Schema::from(previous_schema, schema, &hints);
-        let Some(rename) = ask_next_rename(&diff, &mut confirmed)? else {
+        let Some(rename) = ask_next_rename(&diff, &mut confirmed, ask_rename)? else {
             break;
         };
 
@@ -83,6 +83,7 @@ fn collect_rename_hints(previous_schema: &Schema, schema: &Schema) -> Result<dif
 fn ask_next_rename(
     diff: &diff::Schema<'_>,
     confirmed: &mut ConfirmedDrops,
+    mut ask_rename: impl FnMut(String, &str, &[&str]) -> Result<Option<usize>>,
 ) -> Result<Option<Rename>> {
     let added_tables: Vec<_> = diff
         .tables()
@@ -384,7 +385,9 @@ impl GenerateCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use toasty::schema::db::{Column, PrimaryKey, Table, Type};
+    use toasty::schema::db::{
+        Column, Index, IndexColumn, IndexOp, IndexScope, PrimaryKey, Table, Type,
+    };
     use toasty_core::stmt;
 
     fn column(index: usize, name: &str, comment: Option<&str>) -> Column {
@@ -432,6 +435,63 @@ mod tests {
             table.comment.as_deref(),
             table.columns[1].comment.as_deref(),
         )
+    }
+
+    /// Renames the table `users` to `accounts`, whose builder-derived
+    /// primary key and `email` indices take the new table name.
+    fn renamed_table_with_derived_indices() -> (Schema, Schema) {
+        let with_indices = |name: &str| {
+            let mut schema = schema(None, None);
+            let table = &mut schema.tables[0];
+            table.name = name.to_string();
+            table.indices = (0..2)
+                .map(|index| Index {
+                    id: IndexId {
+                        table: TableId(0),
+                        index,
+                    },
+                    name: format!("index_{name}_by_{}", table.columns[index].name),
+                    on: TableId(0),
+                    columns: vec![IndexColumn {
+                        column: table.columns[index].id,
+                        op: IndexOp::Eq,
+                        scope: IndexScope::Local,
+                    }],
+                    unique: true,
+                    primary_key: index == 0,
+                })
+                .collect();
+            schema
+        };
+        (with_indices("users"), with_indices("accounts"))
+    }
+
+    #[test]
+    fn never_asks_about_primary_key_indices() {
+        let (previous, next) = renamed_table_with_derived_indices();
+        let mut hints = diff::RenameHints::new();
+        hints.add_table_hint(TableId(0), TableId(0));
+        let diff = diff::Schema::from(&previous, &next, &hints);
+
+        let mut asked = Vec::new();
+        let rename = ask_next_rename(
+            &diff,
+            &mut ConfirmedDrops::default(),
+            |_, dropped: &str, added: &[&str]| {
+                asked.push((dropped.to_string(), added.join(",")));
+                Ok(None)
+            },
+        )
+        .unwrap();
+
+        assert!(rename.is_none());
+        assert_eq!(
+            asked,
+            [(
+                "index_users_by_email".to_string(),
+                "index_accounts_by_email".to_string()
+            )]
+        );
     }
 
     #[test]

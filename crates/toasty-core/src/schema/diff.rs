@@ -29,7 +29,7 @@ pub use ty::Type;
 
 use hashbrown::HashMap;
 
-use crate::schema::db::{ColumnId, IndexId, Schema as DbSchema, TableId};
+use crate::schema::db::{self, ColumnId, IndexId, Schema as DbSchema, TableId};
 
 /// Hints that tell the diff algorithm which schema items were renamed.
 ///
@@ -89,12 +89,12 @@ impl RenameHints {
     }
 
     /// Returns `true` if a rename hint renames some table to `to`.
-    pub(super) fn is_table_target(&self, to: TableId) -> bool {
+    fn is_table_target(&self, to: TableId) -> bool {
         self.tables.values().any(|&target| target == to)
     }
 
     /// Returns `true` if a rename hint renames some column to `to`.
-    pub(super) fn is_column_target(&self, to: ColumnId) -> bool {
+    fn is_column_target(&self, to: ColumnId) -> bool {
         self.columns.values().any(|&target| target == to)
     }
 
@@ -133,11 +133,6 @@ impl<'a> Context<'a> {
         self.rename_hints
     }
 
-    /// Returns the schema before the change.
-    pub(super) fn previous(&self) -> &'a DbSchema {
-        self.previous
-    }
-
     /// Creates a new diff context from the previous schema, the next schema,
     /// and the rename hints that map old IDs to new IDs.
     pub fn new(previous: &'a DbSchema, next: &'a DbSchema, rename_hints: &'a RenameHints) -> Self {
@@ -151,5 +146,48 @@ impl<'a> Context<'a> {
     /// Returns the schema after the change.
     pub fn next(&self) -> &'a DbSchema {
         self.next
+    }
+
+    /// Returns the table of the next schema that the table `id` of the
+    /// previous schema becomes: the one a rename hint names, or else the one
+    /// of the same name unless a hint renames another table to it.
+    fn next_table(&self, id: TableId) -> Option<&'a db::Table> {
+        if let Some(next_id) = self.rename_hints.get_table(id) {
+            return Some(self.next.table(next_id));
+        }
+
+        let name = &self.previous.table(id).name;
+        self.next
+            .tables
+            .iter()
+            .find(|table| table.name == *name && !self.rename_hints.is_table_target(table.id))
+    }
+
+    /// Returns the column of the next schema that the column `id` of the
+    /// previous schema becomes, matched within its table like
+    /// [`Self::next_table`] matches tables.
+    fn next_column(&self, id: ColumnId) -> Option<&'a db::Column> {
+        if let Some(next_id) = self.rename_hints.get_column(id) {
+            return Some(self.next.column(next_id));
+        }
+
+        let name = &self.previous.column(id).name;
+        self.next_table(id.table)?
+            .columns
+            .iter()
+            .find(|column| column.name == *name && !self.rename_hints.is_column_target(column.id))
+    }
+
+    /// Returns `true` if the primary key of `next` covers other columns, or
+    /// the same columns in another order, than the one of `previous`.
+    fn primary_key_changed(&self, previous: &db::Table, next: &db::Table) -> bool {
+        let previous_key = previous
+            .primary_key
+            .columns
+            .iter()
+            .map(|&id| self.next_column(id).map(|column| column.id));
+        let next_key = next.primary_key.columns.iter().copied().map(Some);
+
+        !previous_key.eq(next_key)
     }
 }

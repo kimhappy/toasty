@@ -1,5 +1,8 @@
 use toasty_core::schema::{
-    db::{Column, ColumnId, IndexId, PrimaryKey, Schema, Table, TableId, Type},
+    db::{
+        Column, ColumnId, Index, IndexColumn, IndexId, IndexOp, IndexScope, PrimaryKey, Schema,
+        Table, TableId, Type,
+    },
     diff,
 };
 use toasty_core::stmt;
@@ -193,5 +196,43 @@ fn name_match_yields_to_a_rename_hint() {
         d[1],
         diff::Table::Alter { previous, next, .. }
             if previous.name == "users" && next.name == "people"
+    ));
+}
+
+/// Keys `table` by its columns at `columns`, with the index the schema builder
+/// derives for the key.
+fn keyed_by(mut table: Table, columns: &[usize]) -> Table {
+    table.primary_key.columns = columns.iter().map(|&i| table.columns[i].id).collect();
+    table.indices = vec![Index {
+        id: table.primary_key.index,
+        name: format!("index_{}_by_key", table.name),
+        on: table.id,
+        columns: table
+            .primary_key
+            .columns
+            .iter()
+            .map(|&column| IndexColumn {
+                column,
+                op: IndexOp::Eq,
+                scope: IndexScope::Local,
+            })
+            .collect(),
+        unique: true,
+        primary_key: true,
+    }];
+    table
+}
+
+#[test]
+fn reordered_key_columns_alter_only_the_table() {
+    let from_schema = make_schema(vec![keyed_by(make_table(0, "users", 2), &[0, 1])]);
+    let to_schema = make_schema(vec![keyed_by(make_table(0, "users", 2), &[1, 0])]);
+    let hints = diff::RenameHints::new();
+
+    let d = diff::Schema::from(&from_schema, &to_schema, &hints);
+    assert!(matches!(
+        d.tables(),
+        [diff::Table::Alter { columns, indices, .. }]
+            if columns.is_empty() && indices.is_empty()
     ));
 }
