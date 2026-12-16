@@ -266,6 +266,19 @@ fn rename_table_leaves_primary_key_index_alone() {
             "{flavor}"
         );
     }
+
+    // MySQL names the table in DROP INDEX, which by then has its new name.
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    let sql = serialize_migration(&stmts, "mysql");
+
+    assert_eq!(
+        sql,
+        [
+            "ALTER TABLE `users` RENAME TO `accounts`;",
+            "DROP INDEX `index_users_by_name` ON `accounts`;",
+            "CREATE UNIQUE INDEX `index_accounts_by_name` ON `accounts` (`name`);",
+        ]
+    );
 }
 
 #[test]

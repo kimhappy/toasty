@@ -1,12 +1,15 @@
 use super::{Name, Statement};
 
-use toasty_core::schema::db::Index;
+use toasty_core::schema::db::{Index, TableId};
 
 /// A statement to drop a SQL index.
 #[derive(Debug, Clone)]
 pub struct DropIndex {
     /// Name of the index.
     pub name: Name,
+
+    /// Table the index belongs to. MySQL requires it in `DROP INDEX`.
+    pub on: TableId,
 
     /// Whether or not to add an `IF EXISTS` clause.
     pub if_exists: bool,
@@ -19,6 +22,7 @@ impl Statement {
     pub fn drop_index(index: &Index) -> Self {
         DropIndex {
             name: Name::from(&index.name[..]),
+            on: index.on,
             if_exists: false,
         }
         .into()
@@ -30,6 +34,7 @@ impl Statement {
     pub fn drop_index_if_exists(index: &Index) -> Self {
         DropIndex {
             name: Name::from(&index.name[..]),
+            on: index.on,
             if_exists: true,
         }
         .into()

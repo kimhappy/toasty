@@ -395,6 +395,11 @@ impl ToSql for &stmt::DropIndex {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
         let if_exists = if self.if_exists { "IF EXISTS " } else { "" };
         fmt!(f, "DROP INDEX " if_exists self.name);
+
+        if let Dialect::Mysql | Dialect::MariaDb = f.serializer.dialect {
+            let table = f.serializer.table(self.on);
+            fmt!(f, " ON " Ident(&table.name));
+        }
     }
 }
 

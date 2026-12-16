@@ -147,6 +147,18 @@ fn drop_index_before_indexed_column() {
             "ALTER TABLE \"users\" DROP COLUMN \"email\";",
         ]
     );
+
+    // MySQL requires the table an index belongs to.
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    let sql = serialize_migration(&stmts, "mysql");
+
+    assert_eq!(
+        sql,
+        [
+            "DROP INDEX `idx_users_email` ON `users`;",
+            "ALTER TABLE `users` DROP COLUMN `email`;",
+        ]
+    );
 }
 
 #[test]
