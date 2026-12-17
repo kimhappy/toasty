@@ -467,3 +467,103 @@ fn multiple_operations() {
     let d = diff::Index::diff(&cx, &from_indices, &to_indices);
     assert_eq!(d.len(), 4);
 }
+
+#[test]
+fn name_match_yields_to_a_rename_hint() {
+    // `idx_b` is renamed to `idx_a`, so the old `idx_a` is dropped rather
+    // than matched to the next `idx_a` as well.
+    let columns = vec![make_column(0, 0, "id"), make_column(0, 1, "name")];
+    let from_indices = vec![
+        make_index(
+            0,
+            0,
+            "idx_a",
+            vec![(0, IndexOp::Eq, IndexScope::Local)],
+            false,
+        ),
+        make_index(
+            0,
+            1,
+            "idx_b",
+            vec![(1, IndexOp::Eq, IndexScope::Local)],
+            false,
+        ),
+    ];
+    let to_indices = vec![make_index(
+        0,
+        0,
+        "idx_a",
+        vec![(1, IndexOp::Eq, IndexScope::Local)],
+        false,
+    )];
+
+    let from_schema = make_schema_with_indices(0, columns.clone(), from_indices.clone());
+    let to_schema = make_schema_with_indices(0, columns, to_indices.clone());
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_index_hint(
+        IndexId {
+            table: TableId(0),
+            index: 1,
+        },
+        IndexId {
+            table: TableId(0),
+            index: 0,
+        },
+    );
+    let cx = diff::Context::new(&from_schema, &to_schema, &hints);
+
+    let d = diff::Index::diff(&cx, &from_indices, &to_indices);
+    assert_eq!(d.len(), 2);
+    assert!(matches!(d[0], diff::Index::Drop(index) if index.name == "idx_a"));
+    assert!(matches!(
+        d[1],
+        diff::Index::Alter { previous, next }
+            if previous.name == "idx_b" && next.name == "idx_a"
+    ));
+}
+
+#[test]
+fn index_column_renamed_onto_a_dropped_name_is_a_change() {
+    // `full_name` takes the name of the dropped `name` column, so an index
+    // on `name` now covers a different column.
+    let from_columns = vec![
+        make_column(0, 0, "id"),
+        make_column(0, 1, "name"),
+        make_column(0, 2, "full_name"),
+    ];
+    let to_columns = vec![make_column(0, 0, "id"), make_column(0, 1, "name")];
+    let indices = || {
+        vec![make_index(
+            0,
+            0,
+            "idx_name",
+            vec![(1, IndexOp::Eq, IndexScope::Local)],
+            false,
+        )]
+    };
+
+    let from_schema = make_schema_with_indices(0, from_columns, indices());
+    let to_schema = make_schema_with_indices(0, to_columns, indices());
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(
+        ColumnId {
+            table: TableId(0),
+            index: 2,
+        },
+        ColumnId {
+            table: TableId(0),
+            index: 1,
+        },
+    );
+    let cx = diff::Context::new(&from_schema, &to_schema, &hints);
+
+    let d = diff::Index::diff(
+        &cx,
+        &from_schema.tables[0].indices,
+        &to_schema.tables[0].indices,
+    );
+    assert_eq!(d.len(), 1);
+    assert!(matches!(d[0], diff::Index::Alter { .. }));
+}

@@ -23,9 +23,10 @@ pub enum Column<'a> {
 impl<'a> Column<'a> {
     /// Computes the diff between two column slices.
     ///
-    /// Uses [`Context`] to resolve rename hints. Columns matched by name (or
-    /// by rename hint) are compared field-by-field; unmatched columns in
-    /// `previous` become drops, and unmatched columns in `next` become adds.
+    /// Uses [`Context`] to resolve rename hints. Columns matched by rename
+    /// hint, or else by name unless a hint renames another column to it, are
+    /// compared field-by-field; unmatched columns in `previous` become drops,
+    /// and unmatched columns in `next` become adds.
     ///
     /// # Examples
     ///
@@ -52,7 +53,9 @@ impl<'a> Column<'a> {
         let mut changes = vec![];
         let mut add_ids: HashSet<_> = next.iter().map(|next| next.id).collect();
         let next_map = HashMap::<&str, &'a db::Column>::from_iter(
-            next.iter().map(|to| (to.name.as_str(), to)),
+            next.iter()
+                .filter(|to| !cx.rename_hints().is_column_target(to.id))
+                .map(|to| (to.name.as_str(), to)),
         );
 
         for previous in previous {

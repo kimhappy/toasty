@@ -24,9 +24,9 @@ impl<'a> Index<'a> {
     /// Computes the diff between two index slices.
     ///
     /// Uses [`Context`] to resolve rename hints for both indices and columns.
-    /// Indices matched by name (or by rename hint) are compared; unmatched
-    /// indices in `previous` become drops, and unmatched indices in `next`
-    /// become creates.
+    /// Indices matched by rename hint, or else by name unless a hint renames
+    /// another index to it, are compared; unmatched indices in `previous`
+    /// become drops, and unmatched indices in `next` become creates.
     ///
     /// # Examples
     ///
@@ -61,6 +61,7 @@ impl<'a> Index<'a> {
                         let previous_column = cx.previous().column(previous_col.column);
                         let next_column = cx.next().column(next_col.column);
                         previous_column.name == next_column.name
+                            && !cx.rename_hints().is_column_target(next_col.column)
                     };
 
                 if !columns_match {
@@ -73,8 +74,11 @@ impl<'a> Index<'a> {
 
         let mut changes = vec![];
         let mut create_ids: HashSet<_> = next.iter().map(|to| to.id).collect();
-        let next_map =
-            HashMap::<&str, &'a db::Index>::from_iter(next.iter().map(|to| (to.name.as_str(), to)));
+        let next_map = HashMap::<&str, &'a db::Index>::from_iter(
+            next.iter()
+                .filter(|to| !cx.rename_hints().is_index_target(to.id))
+                .map(|to| (to.name.as_str(), to)),
+        );
 
         for previous in previous {
             let next = if let Some(next_id) = cx.rename_hints().get_index(previous.id) {

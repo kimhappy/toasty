@@ -219,3 +219,39 @@ fn multiple_operations() {
     let d = diff::Column::diff(&cx, &from_cols, &to_cols);
     assert_eq!(d.len(), 4);
 }
+
+#[test]
+fn name_match_yields_to_a_rename_hint() {
+    // `full_name` is renamed to `name`, so the old `name` is dropped rather
+    // than matched to the next `name` as well.
+    let from_cols = vec![
+        make_column(0, 0, "name", Type::Text, false),
+        make_column(0, 1, "full_name", Type::Text, false),
+    ];
+    let to_cols = vec![make_column(0, 0, "name", Type::Text, false)];
+
+    let from_schema = make_schema_with_columns(0, from_cols.clone());
+    let to_schema = make_schema_with_columns(0, to_cols.clone());
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(
+        ColumnId {
+            table: TableId(0),
+            index: 1,
+        },
+        ColumnId {
+            table: TableId(0),
+            index: 0,
+        },
+    );
+    let cx = diff::Context::new(&from_schema, &to_schema, &hints);
+
+    let d = diff::Column::diff(&cx, &from_cols, &to_cols);
+    assert_eq!(d.len(), 2);
+    assert!(matches!(d[0], diff::Column::Drop(column) if column.name == "name"));
+    assert!(matches!(
+        d[1],
+        diff::Column::Alter { previous, next }
+            if previous.name == "full_name" && next.name == "name"
+    ));
+}

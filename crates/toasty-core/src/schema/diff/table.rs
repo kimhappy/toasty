@@ -27,10 +27,10 @@ pub enum Table<'a> {
 impl<'a> Table<'a> {
     /// Computes the diff between two table slices.
     ///
-    /// Uses [`Context`] to resolve rename hints. Tables matched by name (or
-    /// by rename hint) are compared for column and index changes; unmatched
-    /// tables in `previous` become drops, and unmatched tables in `next`
-    /// become creates.
+    /// Uses [`Context`] to resolve rename hints. Tables matched by rename
+    /// hint, or else by name unless a hint renames another table to it, are
+    /// compared for column and index changes; unmatched tables in `previous`
+    /// become drops, and unmatched tables in `next` become creates.
     ///
     /// # Examples
     ///
@@ -48,7 +48,9 @@ impl<'a> Table<'a> {
         let mut create_ids: HashSet<_> = next.iter().map(|next| next.id).collect();
 
         let next_map = HashMap::<&str, &'a db::Table>::from_iter(
-            next.iter().map(|next| (next.name.as_str(), next)),
+            next.iter()
+                .filter(|next| !cx.rename_hints().is_table_target(next.id))
+                .map(|next| (next.name.as_str(), next)),
         );
 
         for previous in previous {

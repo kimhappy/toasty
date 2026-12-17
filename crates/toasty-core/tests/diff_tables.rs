@@ -171,3 +171,27 @@ fn multiple_operations() {
     let d = diff::Table::diff(&cx, &from_tables, &to_tables);
     assert_eq!(d.len(), 4);
 }
+
+#[test]
+fn name_match_yields_to_a_rename_hint() {
+    // `users` is renamed to `people`, so the old `people` cannot also match
+    // the next `people` by name: it is dropped.
+    let from_tables = vec![make_table(0, "people", 2), make_table(1, "users", 2)];
+    let to_tables = vec![make_table(0, "people", 2)];
+
+    let from_schema = make_schema(from_tables.clone());
+    let to_schema = make_schema(to_tables.clone());
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_table_hint(TableId(1), TableId(0));
+    let cx = diff::Context::new(&from_schema, &to_schema, &hints);
+
+    let d = diff::Table::diff(&cx, &from_tables, &to_tables);
+    assert_eq!(d.len(), 2);
+    assert!(matches!(d[0], diff::Table::Drop(table) if table.name == "people"));
+    assert!(matches!(
+        d[1],
+        diff::Table::Alter { previous, next, .. }
+            if previous.name == "users" && next.name == "people"
+    ));
+}

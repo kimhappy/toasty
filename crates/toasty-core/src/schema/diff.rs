@@ -87,6 +87,21 @@ impl RenameHints {
     pub(super) fn get_index(&self, from: IndexId) -> Option<IndexId> {
         self.indices.get(&from).copied()
     }
+
+    /// Returns `true` if a rename hint renames some table to `to`.
+    pub(super) fn is_table_target(&self, to: TableId) -> bool {
+        self.tables.values().any(|&target| target == to)
+    }
+
+    /// Returns `true` if a rename hint renames some column to `to`.
+    pub(super) fn is_column_target(&self, to: ColumnId) -> bool {
+        self.columns.values().any(|&target| target == to)
+    }
+
+    /// Returns `true` if a rename hint renames some index to `to`.
+    pub(super) fn is_index_target(&self, to: IndexId) -> bool {
+        self.indices.values().any(|&target| target == to)
+    }
 }
 
 /// Shared context passed to all diff computations.
