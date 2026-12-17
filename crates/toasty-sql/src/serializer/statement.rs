@@ -124,14 +124,25 @@ impl ToSql for &stmt::AlterColumn {
                     fmt!(&mut f, "ALTER TABLE " table_name " ALTER COLUMN " column_name " TYPE " ty);
 
                     if let Some(into_list) = &self.into_list {
-                        fmt!(&mut f, " USING " into_list);
-                    } else if let Some(intermediate_ty) =
-                        enum_change_intermediate_ty(&self.column_def.ty, ty)
-                    {
-                        fmt!(
-                            &mut f,
-                            " USING " Ident(&self.column_def.name) "::" intermediate_ty "::" ty
-                        );
+                        let db::Type::List(element_ty) = ty else {
+                            unreachable!("a column only becomes a list of a list type")
+                        };
+                        let element = Converted {
+                            column: &self.column_def.name,
+                            conversion: &Conversion::between(&self.column_def.ty, element_ty),
+                            ty: element_ty,
+                        };
+                        fmt!(&mut f, " USING " OneElementList { list: into_list, element });
+                    } else {
+                        let conversion = Conversion::between(&self.column_def.ty, ty);
+                        if !matches!(conversion, Conversion::Assignment) {
+                            let value = Converted {
+                                column: &self.column_def.name,
+                                conversion: &conversion,
+                                ty,
+                            };
+                            fmt!(&mut f, " USING " value);
+                        }
                     }
                 }
                 AlterColumnChanges {
@@ -237,24 +248,97 @@ impl ToSql for &stmt::AlterColumn {
     }
 }
 
-/// Returns the text type used to convert between distinct PostgreSQL enum types.
-/// PostgreSQL does not define casts between separately declared enums, even when
-/// their variants match, so `ALTER COLUMN ... TYPE` must cast each value through
-/// its textual label. See <https://wiki.postgresql.org/wiki/Mass_type_replacement>.
-fn enum_change_intermediate_ty(previous: &db::Type, next: &db::Type) -> Option<&'static str> {
-    match (previous, next) {
-        (db::Type::Enum(previous), db::Type::Enum(next)) if previous.name != next.name => {
-            Some("TEXT")
+/// How PostgreSQL converts a column's existing values when `ALTER COLUMN ...
+/// TYPE` changes its type.
+enum Conversion {
+    /// PostgreSQL applies an implicit or assignment cast; no `USING` clause.
+    Assignment,
+
+    /// Cast each value explicitly, first to `via` when PostgreSQL has no
+    /// direct cast. PostgreSQL only applies implicit and assignment casts on
+    /// its own; text to integer, for one, is explicit.
+    Cast { via: Option<db::Type> },
+}
+
+impl Conversion {
+    fn between(previous: &db::Type, next: &db::Type) -> Self {
+        use db::Type::*;
+
+        let through = |via: db::Type| Self::Cast { via: Some(via) };
+
+        match (previous, next) {
+            (List(previous), List(next)) => match Self::between(previous, next) {
+                Self::Cast { via } => Self::Cast {
+                    via: via.map(|via| List(Box::new(via))),
+                },
+                Self::Assignment => Self::Assignment,
+            },
+            // A scalar becomes a one-element array through
+            // `AlterColumn::into_list`; an array never becomes a scalar.
+            (List(_), _) | (_, List(_)) => Self::Assignment,
+            (Enum(previous), Enum(next)) if previous.name == next.name => Self::Assignment,
+            // PostgreSQL defines no cast between separately declared enums,
+            // even when their variants match, and none from other types to an
+            // enum, so each value goes through its text label. See
+            // <https://wiki.postgresql.org/wiki/Mass_type_replacement>.
+            (_, Enum(_)) => through(Text),
+            (previous, next) if has_assignment_cast(previous, next) => Self::Assignment,
+            (Enum(_), _) => through(Text),
+            // `boolean` only casts to and from `integer`.
+            (Boolean, Integer(4)) | (Integer(4), Boolean) => Self::Cast { via: None },
+            (Boolean, Integer(_) | UnsignedInteger(_))
+            | (Integer(_) | UnsignedInteger(_), Boolean) => through(Integer(4)),
+            _ => Self::Cast { via: None },
         }
-        (db::Type::List(previous), db::Type::List(next)) => {
-            match (previous.as_ref(), next.as_ref()) {
-                (db::Type::Enum(previous), db::Type::Enum(next)) if previous.name != next.name => {
-                    Some("TEXT[]")
-                }
-                _ => None,
-            }
+    }
+}
+
+/// Returns `true` if PostgreSQL converts a scalar `previous` column to `next`
+/// with an implicit or assignment cast. Every type converts to a string type
+/// through its text form; an explicit cast there would silently truncate
+/// values that do not fit a `VARCHAR(n)` instead of failing. A custom type is
+/// left to PostgreSQL.
+fn has_assignment_cast(previous: &db::Type, next: &db::Type) -> bool {
+    use db::Type::*;
+
+    let numeric =
+        |ty: &db::Type| matches!(ty, Integer(_) | UnsignedInteger(_) | Float(_) | Numeric(_));
+    let json = |ty: &db::Type| matches!(ty, Json | Jsonb | Document { .. });
+    let bytes = |ty: &db::Type| matches!(ty, Blob | Binary(_));
+
+    std::mem::discriminant(previous) == std::mem::discriminant(next)
+        || matches!(next, Text | VarChar(_) | Custom(_))
+        || (numeric(previous) && numeric(next))
+        || (json(previous) && json(next))
+        || (bytes(previous) && bytes(next))
+        || matches!(
+            (previous, next),
+            (Date, Timestamp(_) | DateTime(_))
+                | (
+                    Timestamp(_) | DateTime(_),
+                    Timestamp(_) | DateTime(_) | Date | Time(_)
+                )
+                | (Cidr | Inet, Cidr | Inet)
+                | (MacAddr | MacAddr8, MacAddr | MacAddr8)
+        )
+}
+
+/// The `USING` expression that converts `column` to `ty`.
+struct Converted<'a> {
+    column: &'a str,
+    conversion: &'a Conversion,
+    ty: &'a db::Type,
+}
+
+impl ToSql for Converted<'_> {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        let column = || Ident(self.column);
+
+        match self.conversion {
+            Conversion::Assignment => fmt!(f, column()),
+            Conversion::Cast { via: None } => fmt!(f, column() "::" self.ty),
+            Conversion::Cast { via: Some(via) } => fmt!(f, column() "::" via "::" self.ty),
         }
-        _ => None,
     }
 }
 
@@ -315,22 +399,52 @@ impl ToSql for &stmt::CopySource {
     }
 }
 
-impl ToSql for &stmt::WrapInList {
+/// The one-element list `list` turns each value of its column into, holding
+/// `element`.
+struct OneElementList<'a, T> {
+    list: &'a stmt::WrapInList,
+    element: T,
+}
+
+impl<T: ToSql> ToSql for OneElementList<'_, T> {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
-        let column = &self.column;
+        let column = &self.list.column;
         let (open, close, empty) = match f.serializer.dialect {
             Dialect::Postgresql => ("ARRAY[", "]", "'{}'"),
             Dialect::Mysql | Dialect::MariaDb => ("JSON_ARRAY(", ")", "JSON_ARRAY()"),
             Dialect::Sqlite => ("json_array(", ")", "json_array()"),
         };
-        if let Some(on_null) = self.on_null {
+        if let Some(on_null) = self.list.on_null {
             let null = match on_null {
                 stmt::OnNull::Null => "NULL",
                 stmt::OnNull::EmptyList => empty,
             };
             fmt!(f, "CASE WHEN " column " IS NULL THEN " null " ELSE ");
         }
-        fmt!(f, open);
+        fmt!(f, open self.element close);
+        if self.list.on_null.is_some() {
+            fmt!(f, " END");
+        }
+    }
+}
+
+/// `CAST(value AS ty)`.
+struct CastAs<'a> {
+    value: &'a stmt::Name,
+    ty: &'static str,
+}
+
+impl ToSql for CastAs<'_> {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        fmt!(f, "CAST(" self.value " AS " self.ty ")");
+    }
+}
+
+/// The JSON list a MySQL or SQLite statement stores for each value of the
+/// column.
+impl ToSql for &stmt::WrapInList {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        let column = &self.column;
         // MySQL reads the value from a text column, so integers are cast back
         // to become JSON numbers.
         let cast = match (f.serializer.dialect, &self.element) {
@@ -343,12 +457,20 @@ impl ToSql for &stmt::WrapInList {
             _ => None,
         };
         match cast {
-            Some(cast) => fmt!(f, "CAST(" column " AS " cast ")"),
-            None => fmt!(f, column),
-        }
-        fmt!(f, close);
-        if self.on_null.is_some() {
-            fmt!(f, " END");
+            Some(ty) => fmt!(
+                f,
+                OneElementList {
+                    list: self,
+                    element: CastAs { value: column, ty }
+                }
+            ),
+            None => fmt!(
+                f,
+                OneElementList {
+                    list: self,
+                    element: column
+                }
+            ),
         }
     }
 }

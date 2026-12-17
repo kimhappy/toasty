@@ -817,3 +817,62 @@ fn reorder_variants_sqlite() {
         "got: {sql:?}"
     );
 }
+
+// --- PostgreSQL: converting a column to an enum casts through text ---
+
+#[test]
+fn text_to_enum_column_postgresql() {
+    let from = tasks_with_status(Some(Type::Text));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "CREATE TYPE \"status\" AS ENUM ('a', 'b');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\" USING \"status\"::TEXT::\"status\";",
+        ]
+    );
+}
+
+#[test]
+fn enum_to_text_column_postgresql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Text));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE TEXT;",
+            "DROP TYPE \"status\";",
+        ]
+    );
+}
+
+#[test]
+fn text_array_to_enum_array_column_postgresql() {
+    let from = tasks_with_status(Some(Type::List(Box::new(Type::Text))));
+    let to = tasks_with_status(Some(Type::List(Box::new(Type::Enum(make_enum_type(
+        "status",
+        &["a", "b"],
+    ))))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "CREATE TYPE \"status\" AS ENUM ('a', 'b');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\"[] USING \"status\"::TEXT[]::\"status\"[];",
+        ]
+    );
+}

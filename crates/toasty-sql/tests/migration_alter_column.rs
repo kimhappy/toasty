@@ -2,8 +2,8 @@ use toasty_core::{
     driver::Capability,
     schema::{
         db::{
-            Column, ColumnId, Index, IndexColumn, IndexId, IndexOp, IndexScope, PrimaryKey, Schema,
-            Table, TableId, Type,
+            Column, ColumnId, EnumVariant, Index, IndexColumn, IndexId, IndexOp, IndexScope,
+            PrimaryKey, Schema, Table, TableId, Type, TypeEnum,
         },
         diff,
     },
@@ -450,6 +450,132 @@ fn alter_column_multiple_changes_with_table_rename_postgresql() {
             "ALTER TABLE \"accounts\" ALTER COLUMN \"value\" SET NOT NULL;",
         ]
     );
+}
+
+fn change_type_postgresql(previous: Type, next: Type) -> Vec<String> {
+    let schema = |ty| Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "value", ty),
+            ],
+        )],
+    };
+    let from = schema(previous);
+    let to = schema(next);
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    serialize_migration(&stmts, "postgresql")
+}
+
+#[test]
+fn alter_column_scalar_to_wider_array_postgresql() {
+    assert_eq!(
+        change_type_postgresql(Type::Integer(4), Type::List(Box::new(Type::Integer(8)))),
+        ["ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE BIGINT[] USING ARRAY[\"value\"];"]
+    );
+}
+
+#[test]
+fn alter_column_text_to_enum_array_postgresql() {
+    let status = TypeEnum {
+        name: Some("status".to_string()),
+        variants: vec![EnumVariant {
+            name: "a".to_string(),
+        }],
+    };
+
+    assert_eq!(
+        change_type_postgresql(Type::Text, Type::List(Box::new(Type::Enum(status)))),
+        [
+            "CREATE TYPE \"status\" AS ENUM ('a');",
+            "ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE \"status\"[] USING ARRAY[\"value\"::TEXT::\"status\"];"
+        ]
+    );
+}
+
+#[test]
+fn alter_column_text_to_integer_postgresql() {
+    assert_eq!(
+        change_type_postgresql(Type::Text, Type::Integer(8)),
+        ["ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE BIGINT USING \"value\"::BIGINT;"]
+    );
+}
+
+#[test]
+fn alter_column_text_array_to_integer_array_postgresql() {
+    assert_eq!(
+        change_type_postgresql(
+            Type::List(Box::new(Type::Text)),
+            Type::List(Box::new(Type::Integer(8)))
+        ),
+        ["ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE BIGINT[] USING \"value\"::BIGINT[];"]
+    );
+}
+
+#[test]
+fn alter_column_enum_to_integer_postgresql() {
+    let status = TypeEnum {
+        name: Some("status".to_string()),
+        variants: vec![EnumVariant {
+            name: "1".to_string(),
+        }],
+    };
+
+    assert_eq!(
+        change_type_postgresql(Type::Enum(status), Type::Integer(4)),
+        [
+            "ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE INTEGER USING \"value\"::TEXT::INTEGER;",
+            "DROP TYPE \"status\";",
+        ]
+    );
+}
+
+#[test]
+fn alter_column_boolean_to_integer_postgresql() {
+    assert_eq!(
+        change_type_postgresql(Type::Boolean, Type::Integer(4)),
+        ["ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE INTEGER USING \"value\"::INTEGER;"]
+    );
+}
+
+#[test]
+fn alter_column_boolean_and_bigint_cast_through_integer_postgresql() {
+    assert_eq!(
+        change_type_postgresql(Type::Boolean, Type::Integer(8)),
+        [
+            "ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE BIGINT USING \"value\"::INTEGER::BIGINT;"
+        ]
+    );
+    assert_eq!(
+        change_type_postgresql(Type::Integer(8), Type::Boolean),
+        [
+            "ALTER TABLE \"users\" ALTER COLUMN \"value\" TYPE BOOLEAN USING \"value\"::INTEGER::BOOLEAN;"
+        ]
+    );
+}
+
+#[test]
+fn alter_column_assignment_casts_need_no_using_postgresql() {
+    for (previous, next) in [
+        (Type::Integer(4), Type::Text),
+        (Type::Text, Type::VarChar(10)),
+        (Type::Integer(8), Type::Integer(4)),
+        (Type::Float(8), Type::Integer(8)),
+        (Type::Jsonb, Type::Json),
+        (Type::Date, Type::Timestamp(6)),
+        (
+            Type::List(Box::new(Type::Integer(4))),
+            Type::List(Box::new(Type::Integer(8))),
+        ),
+    ] {
+        let sql = change_type_postgresql(previous, next);
+        assert!(!sql[0].contains("USING"), "got: {sql:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------

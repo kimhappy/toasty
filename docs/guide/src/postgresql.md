@@ -201,7 +201,7 @@ The migration generator emits DDL that PostgreSQL can apply inside a
 single transaction, and `apply_migration` wraps each migration in
 `BEGIN` / `COMMIT`. A failure rolls back cleanly.
 
-Two PostgreSQL-specific behaviors worth knowing:
+PostgreSQL-specific behaviors worth knowing:
 
 **Enum types come first.** Each migration emits `CREATE TYPE` or
 `ALTER TYPE` statements for enum types before any `CREATE TABLE` /
@@ -213,6 +213,16 @@ property change (type, name, NOT NULL, default) as a separate
 statement. Inside a single migration this is invisible — they all
 commit together — but at the SQL level the change is several
 statements, not one.
+
+**Column type changes convert existing rows.** When PostgreSQL cannot
+convert a column to its new type on its own, the type change carries a
+`USING` clause. A scalar column that becomes an array wraps each value
+in a one-element array, as [described in schema
+management](./schema-management.md#changing-a-field-to-or-from-a-list),
+a column that becomes or stops being an enum casts each value through
+its text label, and other changes without an implicit cast, such as
+`TEXT` to `BIGINT`, cast each value explicitly. A value that does not
+convert, such as `'abc'` to `BIGINT`, fails the migration.
 
 The migration tooling does not yet manage zero-downtime online
 migrations on PostgreSQL (concurrent index creation, dual-write

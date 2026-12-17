@@ -54,8 +54,9 @@ fn json_list_element(ty: &stmt::Type) -> bool {
 
 /// Rejects a change of a column of `table` between a list and a single value
 /// whose data the migration cannot carry over. A single value becomes a
-/// one-element list when the list holds values of its type; a list never
-/// becomes a single value, which would lose every element but one.
+/// one-element list, which on MySQL and SQLite must hold values of its type;
+/// a list never becomes a single value, which would lose every element but
+/// one.
 fn check_list_conversion(
     table: &str,
     previous: &Column,
@@ -71,7 +72,7 @@ fn check_list_conversion(
              every element but one; add a new column and move the data by hand"
         )));
     }
-    if !from_list && to_list {
+    if !from_list && to_list && dialect != Dialect::Postgresql {
         if next.ty != stmt::Type::List(Box::new(previous.ty.clone())) {
             return Err(Error::unsupported_feature(format!(
                 "cannot migrate column {column} from {:?} to {:?}: a column only becomes a list \
@@ -79,7 +80,7 @@ fn check_list_conversion(
                 previous.ty, next.ty
             )));
         }
-        if dialect != Dialect::Postgresql && !json_list_element(&previous.ty) {
+        if !json_list_element(&previous.ty) {
             return Err(Error::unsupported_feature(format!(
                 "cannot migrate column {column} from {:?} to a list of it on {dialect:?}, \
                  which only converts strings and integers into a JSON list",

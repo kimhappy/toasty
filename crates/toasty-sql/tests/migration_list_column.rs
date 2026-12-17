@@ -243,7 +243,38 @@ fn single_value_never_becomes_a_list_of_another_type() {
         list_of(core_stmt::Type::I64),
         Type::List(Box::new(Type::Integer(8))),
     );
-    migrate(single_text(false), to, "postgresql");
+    migrate(single_text(false), to, "mysql");
+}
+
+#[test]
+fn single_value_becomes_a_list_of_another_type_postgresql() {
+    let integer_list = |nullable| Column {
+        nullable,
+        ..column(
+            1,
+            "tags",
+            list_of(core_stmt::Type::I64),
+            Type::List(Box::new(Type::Integer(8))),
+        )
+    };
+
+    assert_eq!(
+        migrate(single_text(false), integer_list(false), "postgresql"),
+        [r#"ALTER TABLE "users" ALTER COLUMN "tags" TYPE BIGINT[] USING ARRAY["tags"::BIGINT];"#]
+    );
+    assert_eq!(
+        migrate(single_text(true), integer_list(true), "postgresql"),
+        [
+            r#"ALTER TABLE "users" ALTER COLUMN "tags" TYPE BIGINT[] USING CASE WHEN "tags" IS NULL THEN NULL ELSE ARRAY["tags"::BIGINT] END;"#
+        ]
+    );
+    assert_eq!(
+        migrate(single_text(true), integer_list(false), "postgresql"),
+        [
+            r#"ALTER TABLE "users" ALTER COLUMN "tags" TYPE BIGINT[] USING CASE WHEN "tags" IS NULL THEN '{}' ELSE ARRAY["tags"::BIGINT] END;"#,
+            r#"ALTER TABLE "users" ALTER COLUMN "tags" SET NOT NULL;"#,
+        ]
+    );
 }
 
 #[test]
