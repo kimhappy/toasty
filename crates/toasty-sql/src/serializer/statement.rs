@@ -4,7 +4,10 @@ use crate::{
     serializer::Dialect,
     stmt::{self, AlterColumnChanges, ColumnDef},
 };
-use toasty_core::{schema::db, stmt::SourceTableId};
+use toasty_core::{
+    schema::db,
+    stmt::{SourceTableId, Value},
+};
 
 struct ColumnsWithConstraints<'a>(&'a stmt::CreateTable);
 
@@ -259,6 +262,36 @@ impl ToSql for &stmt::AlterTable {
             stmt::AlterTableAction::RenameTo(new_name) => {
                 fmt!(f, "ALTER TABLE " self.name " RENAME TO " new_name);
             }
+            stmt::AlterTableAction::ReplacePrimaryKey(columns) => match f.serializer.dialect {
+                // The key constraint keeps the name PostgreSQL derived from the
+                // table name at creation, even after the table is renamed, so
+                // the statement looks the name up when it runs.
+                Dialect::Postgresql => {
+                    let table = &Value::String(self.name.to_string());
+                    let placeholders = vec!["%I"; columns.len()].join(", ");
+                    let format = &Value::String(format!(
+                        "ALTER TABLE %I DROP CONSTRAINT %I, ADD PRIMARY KEY ({placeholders})"
+                    ));
+                    let columns: Vec<Value> = columns
+                        .iter()
+                        .map(|column| Value::String(column.to_string()))
+                        .collect();
+                    fmt!(
+                        f,
+                        "DO $toasty$ BEGIN EXECUTE format(" format ", " table
+                        ", (SELECT conname FROM pg_constraint WHERE conrelid = quote_ident("
+                        table ")::regclass AND contype = 'p'), " Comma(&columns) "); END $toasty$"
+                    );
+                }
+                Dialect::Mysql | Dialect::MariaDb => {
+                    fmt!(
+                        f,
+                        "ALTER TABLE " self.name " DROP PRIMARY KEY, ADD PRIMARY KEY ("
+                        Comma(columns) ")"
+                    );
+                }
+                Dialect::Sqlite => panic!("SQLite cannot replace a table's primary key"),
+            },
         }
     }
 }

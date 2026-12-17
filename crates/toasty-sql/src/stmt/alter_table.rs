@@ -17,6 +17,9 @@ pub struct AlterTable {
 pub enum AlterTableAction {
     /// Rename the table to a new name.
     RenameTo(Name),
+
+    /// Replace the primary key with one on the named columns.
+    ReplacePrimaryKey(Vec<Name>),
 }
 
 impl Statement {
@@ -25,6 +28,20 @@ impl Statement {
         AlterTable {
             name: Name::from(&table.name[..]),
             action: AlterTableAction::RenameTo(Name::from(new_name)),
+        }
+        .into()
+    }
+
+    /// Replaces a table's primary key with one on `columns`, in order.
+    pub fn alter_table_replace_primary_key<'a>(
+        table_name: &str,
+        columns: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        AlterTable {
+            name: Name::from(table_name),
+            action: AlterTableAction::ReplacePrimaryKey(
+                columns.into_iter().map(Name::from).collect(),
+            ),
         }
         .into()
     }

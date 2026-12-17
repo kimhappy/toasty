@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashSet};
 use toasty_core::{
     driver::{Capability, Dialect},
     schema::{
-        db::{Column, Index, Migration, Schema, Table, TableId, Type, TypeEnum},
+        db::{Column, ColumnId, Index, Migration, Schema, Table, TableId, Type, TypeEnum},
         diff,
     },
 };
@@ -65,6 +65,21 @@ fn changes_column_type(
                 && !(capability.named_enum_types
                     && is_named_enum_type_only_change(previous, next, renamed_types))
     )
+}
+
+/// Takes out of `changes` and returns the ones that must wait until a
+/// replaced primary key is in place: MySQL only allows auto-increment on a
+/// keyed column, and no dialect lets a column of the old key become nullable.
+fn take_key_dependent_changes(changes: &mut AlterColumnChanges) -> AlterColumnChanges {
+    AlterColumnChanges {
+        new_name: None,
+        new_ty: None,
+        new_not_null: changes.new_not_null.take_if(|not_null| !*not_null),
+        new_auto_increment: changes
+            .new_auto_increment
+            .take_if(|auto_increment| *auto_increment),
+        new_comment: None,
+    }
 }
 
 /// Generates the SQL [`Migration`] for a schema diff in the dialect named by
@@ -201,8 +216,9 @@ impl<'a> MigrationStatement<'a> {
             // Check if any column alteration requires table recreation
             // (e.g. SQLite can't alter column type/nullability/auto_increment
             // or the primary key)
+            let replace_primary_key = schema_diff.primary_key_changed(previous, next);
             let needs_recreation = !capability.schema_mutations.alter_column_type
-                && (schema_diff.primary_key_changed(previous, next)
+                && (replace_primary_key
                     || columns
                         .iter()
                         .any(|item| changes_column_type(item, capability, &renamed_types)));
@@ -230,13 +246,39 @@ impl<'a> MigrationStatement<'a> {
                     capability,
                 );
             } else {
+                // A replaced key may cover columns that are added or renamed
+                // here, and dropping a column of the old key would drop the key
+                // with it, so the key is replaced between the two.
+                let (dropped_columns, changed_columns): (Vec<_>, Vec<_>) = columns
+                    .iter()
+                    .partition(|item| replace_primary_key && matches!(item, diff::Column::Drop(_)));
+                Self::emit_column_changes(
+                    &mut result,
+                    schema.clone(),
+                    previous.id,
+                    changed_columns,
+                    capability,
+                    &renamed_types,
+                    replace_primary_key,
+                );
+                if replace_primary_key {
+                    Self::emit_primary_key_replacement(
+                        &mut result,
+                        schema.clone(),
+                        previous.id,
+                        next,
+                        columns,
+                        capability,
+                    );
+                }
                 Self::emit_column_changes(
                     &mut result,
                     schema,
                     previous.id,
-                    columns,
+                    dropped_columns,
                     capability,
                     &renamed_types,
+                    false,
                 );
 
                 if capability.schema_comments.table && previous.comment != next.comment {
@@ -433,25 +475,94 @@ impl<'a> MigrationStatement<'a> {
         ));
     }
 
-    fn emit_column_changes(
+    /// Replaces the primary key of `next`'s table, the table `table` of the
+    /// current schema, already renamed along with its columns, then applies
+    /// the changes [`take_key_dependent_changes`] held back.
+    fn emit_primary_key_replacement(
         result: &mut Vec<Self>,
         schema: Cow<'a, Schema>,
         table: TableId,
+        next: &Table,
         columns: &[diff::Column<'_>],
         capability: &Capability,
-        renamed_types: &HashSet<(&str, &str)>,
     ) {
-        for item in columns.iter() {
+        result.push(Self::new(
+            Statement::alter_table_replace_primary_key(
+                &next.name,
+                next.primary_key
+                    .columns
+                    .iter()
+                    .map(|&id| next.column(id).name.as_str()),
+            ),
+            schema.clone(),
+        ));
+
+        for item in columns {
+            let (current, deferred) = match item {
+                diff::Column::Alter {
+                    previous,
+                    next: col_next,
+                } => {
+                    let deferred = take_key_dependent_changes(&mut AlterColumnChanges::from_diff(
+                        previous, col_next,
+                    ));
+                    let current = Column {
+                        id: previous.id,
+                        nullable: col_next.nullable && deferred.new_not_null.is_none(),
+                        auto_increment: col_next.auto_increment
+                            && deferred.new_auto_increment.is_none(),
+                        ..(*col_next).clone()
+                    };
+                    (current, deferred)
+                }
+                diff::Column::Add(column) => {
+                    let mut changes = AlterColumnChanges::from_diff(
+                        &Column {
+                            auto_increment: false,
+                            ..(*column).clone()
+                        },
+                        column,
+                    );
+                    let current = Column {
+                        id: ColumnId { table, ..column.id },
+                        auto_increment: false,
+                        ..(*column).clone()
+                    };
+                    (current, take_key_dependent_changes(&mut changes))
+                }
+                diff::Column::Drop(_) => continue,
+            };
+            Self::push_alter_column(result, schema.clone(), &current, deferred, capability);
+        }
+    }
+
+    /// Emits the DDL for `columns`. With `defer_key_dependent`, the changes
+    /// [`take_key_dependent_changes`] picks are held back, for
+    /// [`Self::emit_primary_key_replacement`] to apply once the key is replaced.
+    fn emit_column_changes<'c>(
+        result: &mut Vec<Self>,
+        schema: Cow<'a, Schema>,
+        table: TableId,
+        columns: impl IntoIterator<Item = &'c diff::Column<'c>>,
+        capability: &Capability,
+        renamed_types: &HashSet<(&str, &str)>,
+        defer_key_dependent: bool,
+    ) {
+        for item in columns {
             match item {
                 diff::Column::Add(column) => {
+                    let column = Column {
+                        auto_increment: column.auto_increment && !defer_key_dependent,
+                        ..(*column).clone()
+                    };
                     result.push(Self::new(
-                        Statement::add_column(table, column, capability),
+                        Statement::add_column(table, &column, capability),
                         schema.clone(),
                     ));
                     if capability.schema_comments.column && column.comment.is_some() {
                         let table_name = schema.table(table).name.as_str();
                         result.push(Self::new(
-                            Statement::set_column_comment(table_name, column, capability),
+                            Statement::set_column_comment(table_name, &column, capability),
                             schema.clone(),
                         ));
                     }
@@ -475,24 +586,39 @@ impl<'a> MigrationStatement<'a> {
                     if !capability.schema_comments.column {
                         changes.new_comment = None;
                     }
-                    if changes.is_empty() {
-                        continue;
+                    if defer_key_dependent {
+                        take_key_dependent_changes(&mut changes);
                     }
-
-                    let changes = if capability.schema_mutations.alter_column_properties_atomic {
-                        vec![changes]
-                    } else {
-                        changes.split()
-                    };
-
-                    for changes in changes {
-                        result.push(Self::new(
-                            Statement::alter_column(previous, changes, capability),
-                            schema.clone(),
-                        ));
-                    }
+                    Self::push_alter_column(result, schema.clone(), previous, changes, capability);
                 }
             }
+        }
+    }
+
+    /// Emits `changes` to `current`, in one statement where the dialect
+    /// alters several column properties at once.
+    fn push_alter_column(
+        result: &mut Vec<Self>,
+        schema: Cow<'a, Schema>,
+        current: &Column,
+        changes: AlterColumnChanges,
+        capability: &Capability,
+    ) {
+        if changes.is_empty() {
+            return;
+        }
+
+        let changes = if capability.schema_mutations.alter_column_properties_atomic {
+            vec![changes]
+        } else {
+            changes.split()
+        };
+
+        for changes in changes {
+            result.push(Self::new(
+                Statement::alter_column(current, changes, capability),
+                schema.clone(),
+            ));
         }
     }
 

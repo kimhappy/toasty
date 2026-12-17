@@ -1019,6 +1019,163 @@ fn rename_primary_key_column_sqlite_keeps_table() {
     );
 }
 
+/// `users (id, email)` keyed by `id`, with a unique index on `email` named the
+/// way the schema builder names it.
+fn users_keyed_by_id() -> Schema {
+    let mut users = make_table(
+        0,
+        "users",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "email", Type::Text),
+        ],
+    );
+    users.indices = vec![
+        Index {
+            unique: true,
+            primary_key: true,
+            ..make_index(0, 0, "index_users_by_id", 0)
+        },
+        Index {
+            unique: true,
+            ..make_index(0, 1, "index_users_by_email", 1)
+        },
+    ];
+    Schema {
+        tables: vec![users],
+    }
+}
+
+/// `users_keyed_by_id` with the key moved to `email`, whose unique index
+/// becomes the primary key index.
+fn users_keyed_by_email() -> Schema {
+    let mut schema = users_keyed_by_id();
+    let users = &mut schema.tables[0];
+    users.columns[0].primary_key = false;
+    users.columns[1].primary_key = true;
+    users.primary_key.columns = vec![users.columns[1].id];
+    users.indices = vec![Index {
+        unique: true,
+        primary_key: true,
+        ..make_index(0, 0, "index_users_by_email", 1)
+    }];
+    schema
+}
+
+fn migrate(from: &Schema, to: &Schema, flavor: &str, capability: &Capability) -> Vec<String> {
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(from, to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, capability);
+    serialize_migration(&stmts, flavor)
+}
+
+#[test]
+fn change_primary_key_mysql_replaces_key() {
+    // The unique index on `email` turns into the primary key, so it is only
+    // dropped together with the key being replaced.
+    let sql = migrate(
+        &users_keyed_by_id(),
+        &users_keyed_by_email(),
+        "mysql",
+        &Capability::MYSQL,
+    );
+
+    assert_eq!(
+        sql,
+        [
+            "DROP INDEX `index_users_by_email` ON `users`;",
+            "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`email`);",
+        ]
+    );
+}
+
+#[test]
+fn change_primary_key_postgresql_replaces_key() {
+    // PostgreSQL drops the key by its constraint name, which keeps the name the
+    // table had when it was created, so the name is looked up at run time.
+    let sql = migrate(
+        &users_keyed_by_id(),
+        &users_keyed_by_email(),
+        "postgresql",
+        &Capability::POSTGRESQL,
+    );
+
+    assert_eq!(
+        sql,
+        [
+            "DROP INDEX \"index_users_by_email\";",
+            "DO $toasty$ BEGIN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I, ADD PRIMARY KEY (%I)', 'users', (SELECT conname FROM pg_constraint WHERE conrelid = quote_ident('users')::regclass AND contype = 'p'), 'email'); END $toasty$;",
+        ]
+    );
+}
+
+#[test]
+fn change_primary_key_drops_old_key_column_after_replacing_key() {
+    // Dropping `id` while it is still the key would drop the key with it, so
+    // the column goes once the key no longer covers it.
+    let mut users = make_table(0, "users", vec![make_column(0, 0, "email", Type::Text)]);
+    users.indices = vec![Index {
+        unique: true,
+        primary_key: true,
+        ..make_index(0, 0, "index_users_by_email", 0)
+    }];
+    let to = Schema {
+        tables: vec![users],
+    };
+
+    assert_eq!(
+        migrate(&users_keyed_by_id(), &to, "mysql", &Capability::MYSQL),
+        [
+            "DROP INDEX `index_users_by_email` ON `users`;",
+            "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`email`);",
+            "ALTER TABLE `users` DROP COLUMN `id`;",
+        ]
+    );
+}
+
+#[test]
+fn change_primary_key_to_auto_increment_column_mysql() {
+    // MySQL requires an AUTO_INCREMENT column to be keyed, so `id` becomes
+    // AUTO_INCREMENT only after it is the primary key.
+    let mut to = users_keyed_by_id();
+    to.tables[0].columns[0].auto_increment = true;
+
+    assert_eq!(
+        migrate(&users_keyed_by_email(), &to, "mysql", &Capability::MYSQL),
+        [
+            "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`);",
+            "ALTER TABLE `users` CHANGE COLUMN `id` `id` BIGINT NOT NULL AUTO_INCREMENT;",
+            "CREATE UNIQUE INDEX `index_users_by_email` ON `users` (`email`);",
+        ]
+    );
+}
+
+#[test]
+fn rename_table_and_change_primary_key_postgresql() {
+    // The key is replaced under the table's new name and its new column names.
+    let mut to = users_keyed_by_email();
+    to.tables[0].name = "accounts".to_string();
+    to.tables[0].columns[1].name = "login".to_string();
+    to.tables[0].indices[0].name = "index_accounts_by_login".to_string();
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_table_hint(TableId(0), TableId(0));
+    hints.add_column_hint(to.tables[0].columns[1].id, to.tables[0].columns[1].id);
+    let from = users_keyed_by_id();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" RENAME TO \"accounts\";",
+            "DROP INDEX \"index_users_by_email\";",
+            "ALTER TABLE \"accounts\" RENAME COLUMN \"email\" TO \"login\";",
+            "DO $toasty$ BEGIN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I, ADD PRIMARY KEY (%I)', 'accounts', (SELECT conname FROM pg_constraint WHERE conrelid = quote_ident('accounts')::regclass AND contype = 'p'), 'login'); END $toasty$;",
+        ]
+    );
+}
+
 #[test]
 fn drop_primary_key_column_for_one_renamed_onto_its_name_sqlite_recreates_table() {
     // `id` is dropped and `uuid` renamed to `id` to become the key. The key
@@ -1057,6 +1214,61 @@ fn drop_primary_key_column_for_one_renamed_onto_its_name_sqlite_recreates_table(
             "DROP TABLE \"users\";",
             "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
             "PRAGMA foreign_keys = ON;",
+        ]
+    );
+}
+
+#[test]
+fn change_primary_key_makes_old_key_column_nullable_after_replacing_key() {
+    // No dialect lets a key column become nullable, so `id` drops NOT NULL
+    // once the key no longer covers it.
+    let mut to = users_keyed_by_email();
+    to.tables[0].columns[0].nullable = true;
+
+    assert_eq!(
+        migrate(
+            &users_keyed_by_id(),
+            &to,
+            "postgresql",
+            &Capability::POSTGRESQL
+        ),
+        [
+            "DROP INDEX \"index_users_by_email\";",
+            "DO $toasty$ BEGIN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I, ADD PRIMARY KEY (%I)', 'users', (SELECT conname FROM pg_constraint WHERE conrelid = quote_ident('users')::regclass AND contype = 'p'), 'email'); END $toasty$;",
+            "ALTER TABLE \"users\" ALTER COLUMN \"id\" DROP NOT NULL;",
+        ]
+    );
+    assert_eq!(
+        migrate(&users_keyed_by_id(), &to, "mysql", &Capability::MYSQL),
+        [
+            "DROP INDEX `index_users_by_email` ON `users`;",
+            "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`email`);",
+            "ALTER TABLE `users` CHANGE COLUMN `id` `id` BIGINT;",
+        ]
+    );
+}
+
+#[test]
+fn change_primary_key_to_added_auto_increment_column_mysql() {
+    // An added AUTO_INCREMENT column is added without it and gains it once
+    // it is the primary key, as MySQL rejects an unkeyed one.
+    let mut from = make_table(0, "users", vec![make_column(0, 0, "email", Type::Text)]);
+    from.indices = vec![Index {
+        unique: true,
+        primary_key: true,
+        ..make_index(0, 0, "index_users_by_email", 0)
+    }];
+    let from = Schema { tables: vec![from] };
+    let mut to = users_keyed_by_id();
+    to.tables[0].columns[0].auto_increment = true;
+
+    assert_eq!(
+        migrate(&from, &to, "mysql", &Capability::MYSQL),
+        [
+            "ALTER TABLE `users` ADD COLUMN `id` BIGINT NOT NULL;",
+            "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`);",
+            "ALTER TABLE `users` CHANGE COLUMN `id` `id` BIGINT NOT NULL AUTO_INCREMENT;",
+            "CREATE UNIQUE INDEX `index_users_by_email` ON `users` (`email`);",
         ]
     );
 }
