@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use toasty_core::{
     Error, Result,
@@ -111,45 +114,6 @@ fn check_list_conversions(schema_diff: &diff::Schema<'_>, dialect: Dialect) -> R
     Ok(())
 }
 
-/// Returns `true` if a named enum change is handled at the type level and
-/// should not produce column-level DDL.
-fn is_named_enum_type_only_change(
-    previous: &Column,
-    next: &Column,
-    renamed_types: &HashSet<(&str, &str)>,
-) -> bool {
-    if previous.name != next.name
-        || previous.comment != next.comment
-        || previous.nullable != next.nullable
-        || previous.primary_key != next.primary_key
-        || previous.auto_increment != next.auto_increment
-    {
-        return false;
-    }
-
-    // A scalar ↔ array change is a real column type change, so both sides
-    // must have the same shape.
-    let same_shape = matches!(
-        (&previous.storage_ty, &next.storage_ty),
-        (Type::Enum(_), Type::Enum(_)) | (Type::List(_), Type::List(_))
-    );
-
-    if !same_shape {
-        return false;
-    }
-
-    matches!(
-        (
-            previous.storage_ty.named_enum(),
-            next.storage_ty.named_enum(),
-        ),
-        (
-            Some(TypeEnum { name: Some(a), .. }),
-            Some(TypeEnum { name: Some(b), .. }),
-        ) if a == b || renamed_types.contains(&(a.as_str(), b.as_str()))
-    )
-}
-
 /// Returns `true` if `next` is `previous` under another name: same columns,
 /// following column renames, in the same order and with the same options.
 fn index_renamed_only(schema_diff: &diff::Schema<'_>, previous: &Index, next: &Index) -> bool {
@@ -171,17 +135,12 @@ fn index_renamed_only(schema_diff: &diff::Schema<'_>, previous: &Index, next: &I
 /// Returns `true` if `item` changes a column's type, nullability or
 /// auto-increment in a way that needs column DDL, which SQLite only gets by
 /// rebuilding the table.
-fn changes_column_type(
-    item: &diff::Column<'_>,
-    capability: &Capability,
-    renamed_types: &HashSet<(&str, &str)>,
-) -> bool {
+fn changes_column_type(item: &diff::Column<'_>, enum_types: &EnumTypeChanges) -> bool {
     matches!(
         item,
         diff::Column::Alter { previous, next }
-            if AlterColumnChanges::from_diff(previous, next).has_type_change()
-                && !(capability.named_enum_types
-                    && is_named_enum_type_only_change(previous, next, renamed_types))
+            if AlterColumnChanges::from_diff(&enum_types.current_column(previous, next), next)
+                .has_type_change()
     )
 }
 
@@ -322,6 +281,98 @@ fn order_renames<T: Copy>(mut pending: Vec<Rename<T>>, taken: &HashSet<&str>) ->
     steps
 }
 
+/// The enum type DDL of a migration, which runs before any table change on
+/// a database with named enum types.
+struct EnumTypeChanges {
+    named: bool,
+    statements: Vec<Statement>,
+    /// Types dropped once no column uses them any more.
+    dropped: Vec<String>,
+    /// Each previous type the statements change, keyed by its previous name,
+    /// as they leave it.
+    current: HashMap<String, TypeEnum>,
+}
+
+impl EnumTypeChanges {
+    /// Returns `previous` with the enum type it stores as that type stands
+    /// once the type changes ran. A database without named enum types does
+    /// not see an enum's name, so it is taken from `next`.
+    fn current_column(&self, previous: &Column, next: &Column) -> Column {
+        let mut column = previous.clone();
+        let current = match &mut column.storage_ty {
+            Type::Enum(ty) => ty,
+            Type::List(element) => match element.as_mut() {
+                Type::Enum(ty) => ty,
+                _ => return column,
+            },
+            _ => return column,
+        };
+
+        if !self.named {
+            if let Some(next) = next.storage_ty.named_enum() {
+                current.name.clone_from(&next.name);
+            }
+        } else if let Some(name) = &current.name
+            && let Some(ty) = self.current.get(name)
+        {
+            *current = ty.clone();
+        }
+        column
+    }
+
+    /// Plans the DDL for the type diff.
+    fn new(schema_diff: &diff::Schema<'_>, capability: &Capability) -> Self {
+        let mut changes = EnumTypeChanges {
+            named: capability.named_enum_types,
+            statements: Vec::new(),
+            dropped: Vec::new(),
+            current: HashMap::new(),
+        };
+        if !capability.named_enum_types {
+            return changes;
+        }
+
+        for item in schema_diff.types() {
+            match item {
+                diff::Type::Create(ty) => changes.push(Statement::create_enum_type(ty)),
+                diff::Type::Rename { previous, next } => {
+                    changes.push(Statement::rename_type(type_name(previous), type_name(next)));
+                    changes
+                        .current
+                        .insert(type_name(previous).to_string(), next.clone());
+                }
+                diff::Type::ChangeVariants { previous, next } if next.extends(previous) => {
+                    for variant in &next.variants[previous.variants.len()..] {
+                        changes.push(Statement::alter_type_add_value(type_name(next), variant));
+                    }
+                    changes
+                        .current
+                        .insert(type_name(previous).to_string(), next.clone());
+                }
+                diff::Type::ChangeVariants { previous, next } => {
+                    panic!(
+                        "enum type `{}`: variants changed from {:?} to {:?}; PostgreSQL \
+                         only supports appending variants to an existing enum type",
+                        type_name(next),
+                        variant_names(previous),
+                        variant_names(next),
+                    );
+                }
+                diff::Type::Drop(ty) => changes.dropped.push(type_name(ty).to_string()),
+            }
+        }
+        changes
+    }
+
+    fn push(&mut self, statement: Statement) {
+        self.statements.push(statement);
+    }
+}
+
+fn type_name(ty: &TypeEnum) -> &str {
+    ty.name.as_deref().expect("named enum type")
+}
+
 fn variant_names(ty: &TypeEnum) -> Vec<&str> {
     ty.variants
         .iter()
@@ -383,9 +434,10 @@ impl<'a> MigrationStatement<'a> {
     ///
     /// Walks the diff's type, table, column, and index changes and produces
     /// the corresponding DDL statements. Type changes (CREATE TYPE, ALTER
-    /// TYPE) are emitted before table changes. On databases that lack
-    /// `ALTER COLUMN` support (e.g. SQLite), column type changes trigger a
-    /// full table recreation sequence.
+    /// TYPE) are emitted before table changes, and columns are converted from
+    /// their types as those changes leave them; unused types are dropped
+    /// last. On databases that lack `ALTER COLUMN` support (e.g. SQLite),
+    /// column type changes trigger a full table recreation sequence.
     ///
     /// # Panics
     ///
@@ -401,62 +453,13 @@ impl<'a> MigrationStatement<'a> {
             panic!("{err}");
         }
 
-        let mut result = Vec::new();
-        let types_diff = schema_diff.types();
-        let renamed_types: HashSet<(&str, &str)> = types_diff
-            .iter()
-            .filter_map(|item| match item {
-                diff::Type::Rename { previous, next } => Some((
-                    previous.name.as_deref().expect("named enum type"),
-                    next.name.as_deref().expect("named enum type"),
-                )),
-                _ => None,
-            })
-            .collect();
+        let mut enum_types = EnumTypeChanges::new(schema_diff, capability);
 
-        // Emit enum type changes before table changes (tables may reference
-        // newly created types).
-        if capability.named_enum_types {
-            for item in types_diff.iter() {
-                match item {
-                    diff::Type::Create(ty) => {
-                        result.push(Self::new(
-                            Statement::create_enum_type(ty),
-                            Cow::Borrowed(schema_diff.next()),
-                        ));
-                    }
-                    diff::Type::Rename { previous, next } => {
-                        result.push(Self::new(
-                            Statement::rename_type(
-                                previous.name.as_deref().expect("named enum type"),
-                                next.name.as_deref().expect("named enum type"),
-                            ),
-                            Cow::Borrowed(schema_diff.previous()),
-                        ));
-                    }
-                    diff::Type::ChangeVariants { previous, next } if next.extends(previous) => {
-                        let type_name = next.name.as_deref().expect("named enum type");
-                        for variant in &next.variants[previous.variants.len()..] {
-                            result.push(Self::new(
-                                Statement::alter_type_add_value(type_name, variant),
-                                Cow::Borrowed(schema_diff.next()),
-                            ));
-                        }
-                    }
-                    diff::Type::ChangeVariants { previous, next } => {
-                        panic!(
-                            "enum type `{}`: variants changed from {:?} to {:?}; PostgreSQL \
-                             only supports appending variants to an existing enum type",
-                            next.name.as_deref().expect("named enum type"),
-                            variant_names(previous),
-                            variant_names(next),
-                        );
-                    }
-                    // Dropped once the table changes no longer reference it.
-                    diff::Type::Drop(_) => {}
-                }
-            }
-        }
+        // Tables may reference newly created types.
+        let mut result: Vec<Self> = std::mem::take(&mut enum_types.statements)
+            .into_iter()
+            .map(|statement| Self::new(statement, Cow::Borrowed(schema_diff.previous())))
+            .collect();
 
         // Index names are unique across the whole database on SQLite and
         // PostgreSQL, so every table and index drop runs before any index is
@@ -499,7 +502,7 @@ impl<'a> MigrationStatement<'a> {
                 && (replace_primary_key
                     || columns
                         .iter()
-                        .any(|item| changes_column_type(item, capability, &renamed_types)));
+                        .any(|item| changes_column_type(item, &enum_types)));
             let index_changes = IndexChanges::new(
                 schema_diff,
                 next,
@@ -530,7 +533,7 @@ impl<'a> MigrationStatement<'a> {
                     previous,
                     columns,
                     capability,
-                    &renamed_types,
+                    &enum_types,
                     replace_primary_key.then_some(next),
                 );
 
@@ -601,15 +604,11 @@ impl<'a> MigrationStatement<'a> {
             }
         }
 
-        if capability.named_enum_types {
-            for item in types_diff.iter() {
-                if let diff::Type::Drop(ty) = item {
-                    result.push(Self::new(
-                        Statement::drop_type(ty.name.as_deref().expect("named enum type")),
-                        Cow::Borrowed(schema_diff.next()),
-                    ));
-                }
-            }
+        for type_name in &enum_types.dropped {
+            result.push(Self::new(
+                Statement::drop_type(type_name),
+                Cow::Borrowed(schema_diff.next()),
+            ));
         }
 
         result
@@ -896,7 +895,7 @@ impl<'a> MigrationStatement<'a> {
         previous: &Table,
         columns: &[diff::Column<'_>],
         capability: &Capability,
-        renamed_types: &HashSet<(&str, &str)>,
+        enum_types: &EnumTypeChanges,
         replaced_key: Option<&Table>,
     ) {
         let defer_key_dependent = replaced_key.is_some();
@@ -928,10 +927,9 @@ impl<'a> MigrationStatement<'a> {
             Self::emit_column_alter(
                 result,
                 schema.clone(),
-                previous,
+                &enum_types.current_column(previous, next),
                 next,
                 capability,
-                renamed_types,
                 defer_key_dependent,
             );
         }
@@ -985,7 +983,10 @@ impl<'a> MigrationStatement<'a> {
             let (previous, next) = moves[step.item];
             let current = Column {
                 name: step.from,
-                ..previous.clone()
+                ..next.map_or_else(
+                    || previous.clone(),
+                    |next| enum_types.current_column(previous, next),
+                )
             };
             match next {
                 Some(next) if step.to == next.name => Self::emit_column_alter(
@@ -994,7 +995,6 @@ impl<'a> MigrationStatement<'a> {
                     &current,
                     next,
                     capability,
-                    renamed_types,
                     defer_key_dependent,
                 ),
                 _ => {
@@ -1064,16 +1064,8 @@ impl<'a> MigrationStatement<'a> {
         current: &Column,
         next: &Column,
         capability: &Capability,
-        renamed_types: &HashSet<(&str, &str)>,
         defer_key_dependent: bool,
     ) {
-        // Skip column-level DDL for named enum changes handled by ALTER TYPE.
-        if capability.named_enum_types
-            && is_named_enum_type_only_change(current, next, renamed_types)
-        {
-            return;
-        }
-
         let mut changes = AlterColumnChanges::from_diff(current, next);
         if !capability.schema_comments.column {
             changes.new_comment = None;

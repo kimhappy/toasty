@@ -876,3 +876,74 @@ fn text_array_to_enum_array_column_postgresql() {
         ]
     );
 }
+
+// --- Enum type names only matter where the database names types ---
+
+fn rename_enum_type_statements(capability: &Capability, flavor: &str) -> Vec<String> {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type("task_status", &["a", "b"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, capability);
+    serialize_migration(&stmts, flavor)
+}
+
+#[test]
+fn rename_enum_type_is_noop_sqlite() {
+    assert!(rename_enum_type_statements(&Capability::SQLITE, "sqlite").is_empty());
+}
+
+#[test]
+fn rename_enum_type_is_noop_mysql() {
+    assert!(rename_enum_type_statements(&Capability::MYSQL, "mysql").is_empty());
+}
+
+fn migrate_postgresql(from: &Schema, to: &Schema, hints: &diff::RenameHints) -> Vec<String> {
+    let diff = diff::Schema::from(from, to, hints);
+    serialize_migration(
+        &MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL),
+        "postgresql",
+    )
+}
+
+#[test]
+fn rename_enum_type_with_its_column_postgresql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let mut to = tasks_with_status(Some(Type::Enum(make_enum_type(
+        "task_state",
+        &["a", "b", "c"],
+    ))));
+    to.tables[0].columns[1].name = "state".to_string();
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[1].id, to.tables[0].columns[1].id);
+
+    assert_eq!(
+        migrate_postgresql(&from, &to, &hints),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"task_state\";",
+            "ALTER TYPE \"task_state\" ADD VALUE 'c';",
+            "ALTER TABLE \"tasks\" RENAME COLUMN \"status\" TO \"state\";",
+        ]
+    );
+}
+
+#[test]
+fn rename_enum_column_without_ddl_on_its_type_sqlite() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let mut to = tasks_with_status(Some(Type::Enum(make_enum_type("task_state", &["a", "b"]))));
+    to.tables[0].columns[1].name = "state".to_string();
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[1].id, to.tables[0].columns[1].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    assert_eq!(
+        serialize_migration(
+            &MigrationStatement::from_diff(&diff, &Capability::SQLITE),
+            "sqlite"
+        ),
+        ["ALTER TABLE \"tasks\" RENAME COLUMN \"status\" TO \"state\";"]
+    );
+}
