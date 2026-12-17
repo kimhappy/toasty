@@ -25,7 +25,7 @@ mod value;
 pub(crate) use value::Value;
 
 use async_trait::async_trait;
-use rusqlite::Connection as RusqliteConnection;
+use rusqlite::{Connection as RusqliteConnection, OptionalExtension};
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
@@ -537,43 +537,108 @@ impl toasty_core::driver::Connection for Connection {
             )
             .map_err(toasty_core::Error::driver_operation_failed)?;
 
-        // Start transaction
-        self.connection
-            .execute("BEGIN", [])
+        // SQLite ignores `PRAGMA foreign_keys` inside a transaction, so the
+        // pragmas around a table rebuild cannot stop its `DROP TABLE` from
+        // firing the `ON DELETE` actions of rows referencing the table.
+        // Enforcement is turned off around the transaction instead, and the
+        // keys are checked before it commits.
+        let foreign_keys: bool = self
+            .connection
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .map_err(toasty_core::Error::driver_operation_failed)?;
-
-        // Execute each migration statement
-        for statement in migration.statements() {
-            if let Err(e) = self
-                .connection
-                .execute(statement, [])
-                .map_err(toasty_core::Error::driver_operation_failed)
-            {
-                self.connection
-                    .execute("ROLLBACK", [])
-                    .map_err(toasty_core::Error::driver_operation_failed)?;
-                return Err(e);
-            }
+        if foreign_keys {
+            self.set_foreign_keys(false)?;
         }
 
-        // Record the migration
-        if let Err(e) = self.connection.execute(
-            "INSERT INTO __toasty_migrations (id, name, applied_at) VALUES (?1, ?2, datetime('now'))",
-            rusqlite::params![id as i64, name],
-        ).map_err(toasty_core::Error::driver_operation_failed) {
-            self.connection.execute("ROLLBACK", []).map_err(toasty_core::Error::driver_operation_failed)?;
-            return Err(e);
-        }
+        let result = self.apply_migration_transaction(id, name, migration, foreign_keys);
 
-        // Commit transaction
-        self.connection
-            .execute("COMMIT", [])
-            .map_err(toasty_core::Error::driver_operation_failed)?;
-        Ok(())
+        if foreign_keys {
+            return result.and(self.set_foreign_keys(true));
+        }
+        result
     }
 }
 
 impl Connection {
+    fn set_foreign_keys(&self, on: bool) -> Result<()> {
+        let value = if on { "ON" } else { "OFF" };
+        self.connection
+            .execute_batch(&format!("PRAGMA foreign_keys = {value}"))
+            .map_err(toasty_core::Error::driver_operation_failed)
+    }
+
+    fn apply_migration_transaction(
+        &self,
+        id: u64,
+        name: &str,
+        migration: &toasty_core::schema::db::Migration,
+        check_foreign_keys: bool,
+    ) -> Result<()> {
+        self.connection
+            .execute("BEGIN", [])
+            .map_err(toasty_core::Error::driver_operation_failed)?;
+
+        let result = self
+            .run_migration(id, name, migration, check_foreign_keys)
+            .and_then(|()| {
+                self.connection
+                    .execute("COMMIT", [])
+                    .map(|_| ())
+                    .map_err(toasty_core::Error::driver_operation_failed)
+            });
+
+        if result.is_err()
+            && !self.connection.is_autocommit()
+            && let Err(error) = self.connection.execute("ROLLBACK", [])
+        {
+            tracing::error!(%error, "failed to roll back a failed migration");
+        }
+        result
+    }
+
+    fn run_migration(
+        &self,
+        id: u64,
+        name: &str,
+        migration: &toasty_core::schema::db::Migration,
+        check_foreign_keys: bool,
+    ) -> Result<()> {
+        for statement in migration.statements() {
+            self.connection
+                .execute(statement, [])
+                .map_err(toasty_core::Error::driver_operation_failed)?;
+        }
+
+        self.connection
+            .execute(
+                "INSERT INTO __toasty_migrations (id, name, applied_at) VALUES (?1, ?2, datetime('now'))",
+                rusqlite::params![id as i64, name],
+            )
+            .map_err(toasty_core::Error::driver_operation_failed)?;
+
+        if check_foreign_keys {
+            self.check_foreign_keys()?;
+        }
+        Ok(())
+    }
+
+    fn check_foreign_keys(&self) -> Result<()> {
+        let violation = self
+            .connection
+            .query_row("PRAGMA foreign_key_check", [], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(2)?))
+            })
+            .optional()
+            .map_err(toasty_core::Error::driver_operation_failed)?;
+
+        match violation {
+            Some((table, parent)) => Err(toasty_core::Error::from_args(format_args!(
+                "migration leaves rows in `{table}` referencing missing rows in `{parent}`"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn create_table(&mut self, schema: &db::Schema, table: &Table) -> Result<()> {
         let serializer = sql::Serializer::sqlite(schema);
 
@@ -599,3 +664,6 @@ impl Connection {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod migration_tests;

@@ -287,8 +287,15 @@ examples, and the rustdoc examples throughout this guide.
 ## Migrations
 
 `apply_migration` wraps each migration in `BEGIN` / `COMMIT`; a
-statement failure rolls the migration back. The migration generator
-emits SQLite-compatible DDL, with one important caveat:
+statement failure rolls the migration back. SQLite ignores
+`PRAGMA foreign_keys` inside a transaction, so on a connection that
+enforces foreign keys the driver turns enforcement off before `BEGIN`,
+runs `PRAGMA foreign_key_check` before `COMMIT`, rolling back if any
+row is left referencing a missing one, and turns enforcement back on
+afterwards.
+
+The migration generator emits SQLite-compatible DDL, with one
+important caveat:
 
 **SQLite cannot `ALTER COLUMN` a type.** Changing a column's type,
 nullability, or auto-increment status, or the table's primary key,
