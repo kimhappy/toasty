@@ -436,6 +436,24 @@ impl ToSql for &stmt::DropIndex {
     }
 }
 
+impl ToSql for &stmt::RenameIndex {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        match f.serializer.dialect {
+            Dialect::Postgresql => {
+                fmt!(f, "ALTER INDEX " self.name " RENAME TO " self.new_name);
+            }
+            Dialect::Mysql | Dialect::MariaDb => {
+                let table = f.serializer.table(self.on);
+                fmt!(
+                    f,
+                    "ALTER TABLE " Ident(&table.name) " RENAME INDEX " self.name " TO " self.new_name
+                );
+            }
+            Dialect::Sqlite => panic!("SQLite cannot rename an index"),
+        }
+    }
+}
+
 impl ToSql for &stmt::Pragma {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
         if !f.serializer.is_sqlite() {
@@ -744,6 +762,7 @@ impl ToSql for &stmt::Statement {
             stmt::Statement::DropIndex(stmt) => stmt.to_sql(f),
             stmt::Statement::DropTable(stmt) => stmt.to_sql(f),
             stmt::Statement::Pragma(stmt) => stmt.to_sql(f),
+            stmt::Statement::RenameIndex(stmt) => stmt.to_sql(f),
             stmt::Statement::RenameType(stmt) => stmt.to_sql(f),
             stmt::Statement::SetColumnComment(stmt) => stmt.to_sql(f),
             stmt::Statement::SetTableComment(stmt) => stmt.to_sql(f),

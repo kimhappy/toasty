@@ -46,6 +46,9 @@ pub use name::Name;
 mod pragma;
 pub use pragma::Pragma;
 
+mod rename_index;
+pub use rename_index::RenameIndex;
+
 mod rename_type;
 pub use rename_type::RenameType;
 
@@ -87,6 +90,8 @@ pub enum Statement {
     DropIndex(DropIndex),
     /// A SQLite PRAGMA statement.
     Pragma(Pragma),
+    /// Rename an index.
+    RenameIndex(RenameIndex),
     /// Rename a type.
     RenameType(RenameType),
     /// Set or remove a column comment.

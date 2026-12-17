@@ -537,3 +537,123 @@ fn renamed_table_changes_use_its_new_name_after_other_renames() {
         ]
     );
 }
+
+/// Renames `users` to `accounts` with the builder's derived indices, hinting
+/// that the `name` index follows the table.
+fn rename_table_and_its_index() -> (Schema, Schema, diff::RenameHints) {
+    let from = Schema {
+        tables: vec![with_builder_indices(id_and_name_table(0, "users"))],
+    };
+    let to = Schema {
+        tables: vec![with_builder_indices(id_and_name_table(0, "accounts"))],
+    };
+    let mut hints = diff::RenameHints::new();
+    hints.add_table_hint(TableId(0), TableId(0));
+    hints.add_index_hint(from.tables[0].indices[1].id, to.tables[0].indices[1].id);
+    (from, to, hints)
+}
+
+#[test]
+fn renamed_index_is_renamed_in_place() {
+    let (from, to, hints) = rename_table_and_its_index();
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" RENAME TO \"accounts\";",
+            "ALTER INDEX \"index_users_by_name\" RENAME TO \"index_accounts_by_name\";",
+        ]
+    );
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        [
+            "ALTER TABLE `users` RENAME TO `accounts`;",
+            "ALTER TABLE `accounts` RENAME INDEX `index_users_by_name` TO `index_accounts_by_name`;",
+        ]
+    );
+
+    // SQLite cannot rename an index.
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    assert_eq!(
+        serialize_migration(&stmts, "sqlite"),
+        [
+            "ALTER TABLE \"users\" RENAME TO \"accounts\";",
+            "DROP INDEX \"index_users_by_name\";",
+            "CREATE UNIQUE INDEX \"index_accounts_by_name\" ON \"accounts\" (\"name\");",
+        ]
+    );
+}
+
+#[test]
+fn index_following_a_renamed_column_is_renamed_in_place() {
+    let from = Schema {
+        tables: vec![with_builder_indices(id_and_name_table(0, "users"))],
+    };
+    let mut to_table = id_and_name_table(0, "users");
+    to_table.columns[1].name = "full_name".to_string();
+    let to = Schema {
+        tables: vec![with_builder_indices(to_table)],
+    };
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[1].id, to.tables[0].columns[1].id);
+    hints.add_index_hint(from.tables[0].indices[1].id, to.tables[0].indices[1].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" RENAME COLUMN \"name\" TO \"full_name\";",
+            "ALTER INDEX \"index_users_by_name\" RENAME TO \"index_users_by_full_name\";",
+        ]
+    );
+}
+
+#[test]
+fn swapped_index_names_go_through_a_temporary_name() {
+    let table = |first: &str, second: &str| {
+        let mut table = id_and_name_table(0, "users");
+        table.indices = vec![
+            make_named_index(0, 0, first, 0),
+            make_named_index(0, 1, second, 1),
+        ];
+        Schema {
+            tables: vec![table],
+        }
+    };
+    let from = table("idx_a", "idx_b");
+    let to = table("idx_b", "idx_a");
+    let mut hints = diff::RenameHints::new();
+    for index in 0..2 {
+        let id = IndexId {
+            table: TableId(0),
+            index,
+        };
+        hints.add_index_hint(id, id);
+    }
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER INDEX \"idx_a\" RENAME TO \"_toasty_tmp_0\";",
+            "ALTER INDEX \"idx_b\" RENAME TO \"idx_a\";",
+            "ALTER INDEX \"_toasty_tmp_0\" RENAME TO \"idx_b\";",
+        ]
+    );
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        [
+            "ALTER TABLE `users` RENAME INDEX `idx_a` TO `_toasty_tmp_0`;",
+            "ALTER TABLE `users` RENAME INDEX `idx_b` TO `idx_a`;",
+            "ALTER TABLE `users` RENAME INDEX `_toasty_tmp_0` TO `idx_b`;",
+        ]
+    );
+}

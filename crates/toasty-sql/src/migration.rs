@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashSet};
 use toasty_core::{
     driver::{Capability, Dialect},
     schema::{
-        db::{Column, ColumnId, Index, Migration, Schema, Table, TableId, Type, TypeEnum},
+        db::{Column, ColumnId, Index, IndexId, Migration, Schema, Table, TableId, Type, TypeEnum},
         diff,
     },
 };
@@ -50,6 +50,24 @@ fn is_named_enum_type_only_change(
     )
 }
 
+/// Returns `true` if `next` is `previous` under another name: same columns,
+/// following column renames, in the same order and with the same options.
+fn index_renamed_only(schema_diff: &diff::Schema<'_>, previous: &Index, next: &Index) -> bool {
+    previous.unique == next.unique
+        && previous.columns.len() == next.columns.len()
+        && previous
+            .columns
+            .iter()
+            .zip(&next.columns)
+            .all(|(prev_col, next_col)| {
+                prev_col.op == next_col.op
+                    && prev_col.scope == next_col.scope
+                    && schema_diff
+                        .next_column(prev_col.column)
+                        .is_some_and(|column| column.id == next_col.column)
+            })
+}
+
 /// Returns `true` if `item` changes a column's type, nullability or
 /// auto-increment in a way that needs column DDL, which SQLite only gets by
 /// rebuilding the table.
@@ -65,6 +83,73 @@ fn changes_column_type(
                 && !(capability.named_enum_types
                     && is_named_enum_type_only_change(previous, next, renamed_types))
     )
+}
+
+/// The index DDL of one altered table, split by the phase of the migration
+/// it runs in.
+struct IndexChanges<'t> {
+    /// Indices dropped before the table's column changes.
+    dropped: Vec<&'t Index>,
+    /// Indices that only change their name, renamed in place after every
+    /// index drop of the migration, keyed by their table and id.
+    renamed: Vec<Rename<(TableId, IndexId)>>,
+    /// Indices created after every index drop and rename of the migration.
+    created: Vec<&'t Index>,
+}
+
+impl<'t> IndexChanges<'t> {
+    /// Splits `indices`, the index diff of the table that becomes `next` in
+    /// `schema_diff`. With `rename_in_place`, an index that only changes its
+    /// name is renamed rather than dropped and created, unless the table is
+    /// `rebuilt`: that drops every index of the old table, so every index of
+    /// `next` is created.
+    fn new(
+        schema_diff: &diff::Schema<'_>,
+        next: &'t Table,
+        indices: &[diff::Index<'t>],
+        rename_in_place: bool,
+        rebuilt: bool,
+    ) -> Self {
+        let mut changes = IndexChanges {
+            dropped: Vec::new(),
+            renamed: Vec::new(),
+            created: Vec::new(),
+        };
+        for item in indices {
+            match *item {
+                diff::Index::Create(index) => changes.created.push(index),
+                diff::Index::Drop(index) => changes.dropped.push(index),
+                diff::Index::Alter {
+                    previous: prev_index,
+                    next: next_index,
+                } if rename_in_place
+                    && !rebuilt
+                    && index_renamed_only(schema_diff, prev_index, next_index) =>
+                {
+                    changes.renamed.push(Rename::new(
+                        (prev_index.on, prev_index.id),
+                        &prev_index.name,
+                        &next_index.name,
+                    ));
+                }
+                diff::Index::Alter {
+                    previous: prev_index,
+                    next: next_index,
+                } => {
+                    changes.dropped.push(prev_index);
+                    changes.created.push(next_index);
+                }
+            }
+        }
+        if rebuilt {
+            changes.created = next
+                .indices
+                .iter()
+                .filter(|index| !index.primary_key)
+                .collect();
+        }
+        changes
+    }
 }
 
 /// Takes out of `changes` and returns the ones that must wait until a
@@ -248,6 +333,12 @@ impl<'a> MigrationStatement<'a> {
 
         let renamed = Self::emit_table_renames(&mut result, schema_diff);
 
+        // SQLite cannot rename an index, so it drops and creates it instead.
+        let renames_indices = matches!(
+            capability.sql,
+            Some(Dialect::Postgresql | Dialect::Mysql | Dialect::MariaDb)
+        );
+        let mut renamed_indices = Vec::new();
         let mut created_indices = Vec::new();
         for table in tables {
             let diff::Table::Alter {
@@ -263,26 +354,23 @@ impl<'a> MigrationStatement<'a> {
 
             let schema = renamed.clone();
 
-            // Check if any column alteration requires table recreation
-            // (e.g. SQLite can't alter column type/nullability/auto_increment
-            // or the primary key)
             let replace_primary_key = schema_diff.primary_key_changed(previous, next);
             let needs_recreation = !capability.schema_mutations.alter_column_type
                 && (replace_primary_key
                     || columns
                         .iter()
                         .any(|item| changes_column_type(item, capability, &renamed_types)));
+            let index_changes = IndexChanges::new(
+                schema_diff,
+                next,
+                indices,
+                renames_indices,
+                needs_recreation,
+            );
 
-            // Drop existing indices before changing columns because they may
-            // reference a column that is being removed or altered.
-            let dropped = indices.iter().filter_map(|item| match item {
-                diff::Index::Drop(index)
-                | diff::Index::Alter {
-                    previous: index, ..
-                } => Some(*index),
-                diff::Index::Create(_) => None,
-            });
-            for index in dropped {
+            // Drop indices before changing columns because they may reference
+            // a column that is being removed or altered.
+            for index in index_changes.dropped {
                 result.push(Self::new(Statement::drop_index(index), schema.clone()));
             }
 
@@ -314,33 +402,23 @@ impl<'a> MigrationStatement<'a> {
                 }
             }
 
-            // Create new indices after the column changes so they reference
-            // the next schema's column definitions. Recreating the table
-            // drops every index of the old table with it, so then all
-            // secondary indices are created again, not only changed ones.
-            let created: Vec<&Index> = if needs_recreation {
-                next.indices
-                    .iter()
-                    .filter(|index| !index.primary_key)
-                    .collect()
-            } else {
-                indices
-                    .iter()
-                    .filter_map(|item| match item {
-                        diff::Index::Create(index) | diff::Index::Alter { next: index, .. } => {
-                            Some(*index)
-                        }
-                        diff::Index::Drop(_) => None,
-                    })
-                    .collect()
-            };
-            for index in created {
-                created_indices.push(Self::new(
+            renamed_indices.extend(index_changes.renamed);
+            created_indices.extend(index_changes.created.into_iter().map(|index| {
+                Self::new(
                     Statement::create_index(index),
                     Cow::Borrowed(schema_diff.next()),
-                ));
-            }
+                )
+            }));
         }
+        // Renames run once every index drop has freed its name and before
+        // any create can claim one.
+        Self::emit_index_renames(
+            &mut result,
+            schema_diff,
+            renamed,
+            renamed_indices,
+            capability,
+        );
         result.append(&mut created_indices);
 
         for table in tables {
@@ -423,6 +501,49 @@ impl<'a> MigrationStatement<'a> {
             schema.to_mut().table_mut(step.item).name = step.to;
         }
         schema
+    }
+
+    /// Renames the indices in `renames`, each keyed by its table and id,
+    /// ordered so that none takes a name another index still holds: across
+    /// the database on PostgreSQL, within the table on MySQL and MariaDB.
+    fn emit_index_renames(
+        result: &mut Vec<Self>,
+        schema_diff: &'a diff::Schema<'a>,
+        schema: Cow<'a, Schema>,
+        renames: Vec<Rename<(TableId, IndexId)>>,
+        capability: &Capability,
+    ) {
+        let taken: HashSet<&str> = schema_diff
+            .previous()
+            .tables
+            .iter()
+            .chain(&schema_diff.next().tables)
+            .flat_map(|table| {
+                std::iter::once(table.name.as_str())
+                    .chain(table.indices.iter().map(|index| index.name.as_str()))
+            })
+            .collect();
+
+        let mut namespaces: Vec<Vec<Rename<(TableId, IndexId)>>> = Vec::new();
+        for rename in renames {
+            let shared = capability.sql == Some(Dialect::Postgresql);
+            match namespaces
+                .iter_mut()
+                .find(|namespace| shared || namespace[0].item.0 == rename.item.0)
+            {
+                Some(namespace) => namespace.push(rename),
+                None => namespaces.push(vec![rename]),
+            }
+        }
+        for step in namespaces
+            .into_iter()
+            .flat_map(|renames| order_renames(renames, &taken))
+        {
+            result.push(Self::new(
+                Statement::rename_index(&step.from, &step.to, step.item.0),
+                schema.clone(),
+            ));
+        }
     }
 
     fn emit_table_recreation(
