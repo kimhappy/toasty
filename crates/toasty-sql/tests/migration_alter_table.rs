@@ -322,3 +322,115 @@ fn rename_primary_key_column_leaves_primary_key_index_alone() {
         );
     }
 }
+
+fn make_named_index(table: usize, index: usize, name: &str, column: usize) -> Index {
+    Index {
+        id: IndexId {
+            table: TableId(table),
+            index,
+        },
+        name: name.to_string(),
+        on: TableId(table),
+        columns: vec![IndexColumn {
+            column: ColumnId {
+                table: TableId(table),
+                index: column,
+            },
+            op: IndexOp::Eq,
+            scope: IndexScope::Local,
+        }],
+        unique: false,
+        primary_key: false,
+    }
+}
+
+fn posts_and_users(posts_index: bool, users_index: bool) -> Vec<Table> {
+    let mut posts = make_table(
+        0,
+        "posts",
+        vec![
+            make_column(0, 0, "id", Type::Integer(8)),
+            make_column(0, 1, "title", Type::Text),
+        ],
+    );
+    let mut users = make_table(
+        1,
+        "users",
+        vec![
+            make_column(1, 0, "id", Type::Integer(8)),
+            make_column(1, 1, "name", Type::Text),
+        ],
+    );
+    if posts_index {
+        posts.indices = vec![make_named_index(0, 0, "idx_lookup", 1)];
+    }
+    if users_index {
+        users.indices = vec![make_named_index(1, 0, "idx_lookup", 1)];
+    }
+    vec![posts, users]
+}
+
+#[test]
+fn move_named_index_between_tables_drops_before_create() {
+    // SQLite and PostgreSQL index names are unique across the database, so
+    // the index must leave `users` before `posts` can take its name, even
+    // though `posts` comes first.
+    let from = Schema {
+        tables: posts_and_users(false, true),
+    };
+    let to = Schema {
+        tables: posts_and_users(true, false),
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        let sql = serialize_migration(&stmts, flavor);
+
+        assert_eq!(
+            sql,
+            [
+                "DROP INDEX \"idx_lookup\";",
+                "CREATE INDEX \"idx_lookup\" ON \"posts\" (\"title\");",
+            ],
+            "{flavor}"
+        );
+    }
+}
+
+#[test]
+fn drop_table_before_reusing_its_index_name() {
+    // Dropping `users` drops `idx_lookup` with it, which must happen before
+    // `posts` creates an index under the same name.
+    let from = Schema {
+        tables: posts_and_users(false, true),
+    };
+    let to = Schema {
+        tables: vec![posts_and_users(true, false).remove(0)],
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        let sql = serialize_migration(&stmts, flavor);
+
+        assert_eq!(
+            sql,
+            [
+                "DROP TABLE \"users\";",
+                "CREATE INDEX \"idx_lookup\" ON \"posts\" (\"title\");",
+            ],
+            "{flavor}"
+        );
+    }
+}

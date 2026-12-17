@@ -163,142 +163,155 @@ impl<'a> MigrationStatement<'a> {
             }
         }
 
-        for table in schema_diff.tables().iter() {
-            match table {
-                diff::Table::Create(table) => {
-                    result.push(Self::new(
-                        Statement::create_table(table, capability),
-                        Cow::Borrowed(schema_diff.next()),
-                    ));
-                    if capability.schema_comments.table
-                        && let Some(comment) = table.comment.as_deref()
-                    {
-                        result.push(Self::new(
-                            Statement::set_table_comment(table.name.as_str(), Some(comment)),
-                            Cow::Borrowed(schema_diff.next()),
-                        ));
-                    }
-                    if capability.schema_comments.column {
-                        for column in &table.columns {
-                            if column.comment.is_some() {
-                                result.push(Self::new(
-                                    Statement::set_column_comment(
-                                        table.name.as_str(),
-                                        column,
-                                        capability,
-                                    ),
-                                    Cow::Borrowed(schema_diff.next()),
-                                ));
-                            }
-                        }
-                    }
-                    for index in &table.indices {
-                        if index.primary_key {
-                            continue; // PK indices are created as part of CREATE TABLE
-                        }
-                        result.push(Self::new(
-                            Statement::create_index(index),
-                            Cow::Borrowed(schema_diff.next()),
-                        ));
-                    }
-                }
-                diff::Table::Drop(table) => result.push(Self::new(
+        // Index names are unique across the whole database on SQLite and
+        // PostgreSQL, so every table and index drop runs before any index is
+        // created: a new index may reuse the name of one dropped elsewhere.
+        let tables = schema_diff.tables();
+        for table in tables {
+            if let diff::Table::Drop(table) = table {
+                result.push(Self::new(
                     Statement::drop_table(table),
                     Cow::Borrowed(schema_diff.previous()),
-                )),
-                diff::Table::Alter {
+                ));
+            }
+        }
+
+        let mut created_indices = Vec::new();
+        for table in tables {
+            let diff::Table::Alter {
+                previous,
+                next,
+                columns,
+                indices,
+                ..
+            } = table
+            else {
+                continue;
+            };
+
+            let mut schema = Cow::Borrowed(schema_diff.previous());
+            if previous.name != next.name {
+                result.push(Self::new(
+                    Statement::alter_table_rename_to(previous, &next.name),
+                    schema.clone(),
+                ));
+                schema.to_mut().table_mut(previous.id).name = next.name.clone();
+            }
+
+            // Check if any column alteration requires table recreation
+            // (e.g. SQLite can't alter column type/nullability/auto_increment
+            // or the primary key)
+            let needs_recreation = !capability.schema_mutations.alter_column_type
+                && (schema_diff.primary_key_changed(previous, next)
+                    || columns
+                        .iter()
+                        .any(|item| changes_column_type(item, capability, &renamed_types)));
+
+            // Drop existing indices before changing columns because they may
+            // reference a column that is being removed or altered.
+            let dropped = indices.iter().filter_map(|item| match item {
+                diff::Index::Drop(index)
+                | diff::Index::Alter {
+                    previous: index, ..
+                } => Some(*index),
+                diff::Index::Create(_) => None,
+            });
+            for index in dropped {
+                result.push(Self::new(Statement::drop_index(index), schema.clone()));
+            }
+
+            if needs_recreation {
+                Self::emit_table_recreation(
+                    &mut result,
+                    schema,
                     previous,
                     next,
                     columns,
-                    indices,
-                    ..
-                } => {
-                    let mut schema = Cow::Borrowed(schema_diff.previous());
-                    if previous.name != next.name {
-                        result.push(Self::new(
-                            Statement::alter_table_rename_to(previous, &next.name),
-                            schema.clone(),
-                        ));
-                        schema.to_mut().table_mut(previous.id).name = next.name.clone();
-                    }
+                    capability,
+                );
+            } else {
+                Self::emit_column_changes(
+                    &mut result,
+                    schema,
+                    previous.id,
+                    columns,
+                    capability,
+                    &renamed_types,
+                );
 
-                    // Check if any column alteration requires table recreation
-                    // (e.g. SQLite can't alter column type/nullability/auto_increment
-                    // or the primary key)
-                    let needs_recreation = !capability.schema_mutations.alter_column_type
-                        && (schema_diff.primary_key_changed(previous, next)
-                            || columns
-                                .iter()
-                                .any(|item| changes_column_type(item, capability, &renamed_types)));
+                if capability.schema_comments.table && previous.comment != next.comment {
+                    result.push(Self::new(
+                        Statement::set_table_comment(next.name.as_str(), next.comment.as_deref()),
+                        Cow::Borrowed(schema_diff.next()),
+                    ));
+                }
+            }
 
-                    // Drop existing indices before changing columns because they may
-                    // reference a column that is being removed or altered.
-                    let dropped = indices.iter().filter_map(|item| match item {
-                        diff::Index::Drop(index)
-                        | diff::Index::Alter {
-                            previous: index, ..
-                        } => Some(*index),
-                        diff::Index::Create(_) => None,
-                    });
-                    for index in dropped {
-                        result.push(Self::new(Statement::drop_index(index), schema.clone()));
-                    }
+            // Create new indices after the column changes so they reference
+            // the next schema's column definitions. Recreating the table
+            // drops every index of the old table with it, so then all
+            // secondary indices are created again, not only changed ones.
+            let created: Vec<&Index> = if needs_recreation {
+                next.indices
+                    .iter()
+                    .filter(|index| !index.primary_key)
+                    .collect()
+            } else {
+                indices
+                    .iter()
+                    .filter_map(|item| match item {
+                        diff::Index::Create(index) | diff::Index::Alter { next: index, .. } => {
+                            Some(*index)
+                        }
+                        diff::Index::Drop(_) => None,
+                    })
+                    .collect()
+            };
+            for index in created {
+                created_indices.push(Self::new(
+                    Statement::create_index(index),
+                    Cow::Borrowed(schema_diff.next()),
+                ));
+            }
+        }
+        result.append(&mut created_indices);
 
-                    if needs_recreation {
-                        Self::emit_table_recreation(
-                            &mut result,
-                            schema,
-                            previous,
-                            next,
-                            columns,
-                            capability,
-                        );
-                    } else {
-                        Self::emit_column_changes(
-                            &mut result,
-                            schema,
-                            previous.id,
-                            columns,
-                            capability,
-                            &renamed_types,
-                        );
-
-                        if capability.schema_comments.table && previous.comment != next.comment {
+        for table in tables {
+            if let diff::Table::Create(table) = table {
+                result.push(Self::new(
+                    Statement::create_table(table, capability),
+                    Cow::Borrowed(schema_diff.next()),
+                ));
+                if capability.schema_comments.table
+                    && let Some(comment) = table.comment.as_deref()
+                {
+                    result.push(Self::new(
+                        Statement::set_table_comment(table.name.as_str(), Some(comment)),
+                        Cow::Borrowed(schema_diff.next()),
+                    ));
+                }
+                if capability.schema_comments.column {
+                    for column in &table.columns {
+                        if column.comment.is_some() {
                             result.push(Self::new(
-                                Statement::set_table_comment(
-                                    next.name.as_str(),
-                                    next.comment.as_deref(),
+                                Statement::set_column_comment(
+                                    table.name.as_str(),
+                                    column,
+                                    capability,
                                 ),
                                 Cow::Borrowed(schema_diff.next()),
                             ));
                         }
                     }
-
-                    // Create new indices after the column changes so they reference
-                    // the next schema's column definitions. Recreating the table
-                    // drops every index of the old table with it, so then all
-                    // secondary indices are created again, not only changed ones.
-                    let created: Vec<&Index> = if needs_recreation {
-                        next.indices
-                            .iter()
-                            .filter(|index| !index.primary_key)
-                            .collect()
-                    } else {
-                        indices
-                            .iter()
-                            .filter_map(|item| match item {
-                                diff::Index::Create(index)
-                                | diff::Index::Alter { next: index, .. } => Some(*index),
-                                diff::Index::Drop(_) => None,
-                            })
-                            .collect()
-                    };
-                    for index in created {
-                        result.push(Self::new(
-                            Statement::create_index(index),
-                            Cow::Borrowed(schema_diff.next()),
-                        ));
+                }
+                for index in &table.indices {
+                    if index.primary_key {
+                        continue; // PK indices are created as part of CREATE TABLE
                     }
+                    result.push(Self::new(
+                        Statement::create_index(index),
+                        Cow::Borrowed(schema_diff.next()),
+                    ));
                 }
             }
         }
