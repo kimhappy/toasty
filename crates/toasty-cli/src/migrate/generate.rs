@@ -195,10 +195,6 @@ fn ask_next_rename(
     Ok(None)
 }
 
-/// Asks whether `dropped` was really dropped or renamed to one of `added`.
-///
-/// Returns the index into `added` of the chosen rename, or `None` when the
-/// user confirmed the drop.
 /// Replaces `next`'s comments with the ones `previous` recorded.
 ///
 /// Used when `schema_comments` is disabled: migrations then leave comments
@@ -241,6 +237,10 @@ fn carry_comments(previous: &Schema, next: &mut Schema, rename_hints: &diff::Ren
     }
 }
 
+/// Asks whether `dropped` was really dropped or renamed to one of `added`.
+///
+/// Returns the index into `added` of the chosen rename, or `None` when the
+/// user confirmed the drop.
 fn ask_rename(prompt: String, dropped: &str, added: &[&str]) -> Result<Option<usize>> {
     let mut options = vec![format!("  Drop \"{dropped}\" ✖")];
     options.extend(
