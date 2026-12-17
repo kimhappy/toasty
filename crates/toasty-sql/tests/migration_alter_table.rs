@@ -434,3 +434,106 @@ fn drop_table_before_reusing_its_index_name() {
         );
     }
 }
+
+fn id_and_name_table(id: usize, name: &str) -> Table {
+    make_table(
+        id,
+        name,
+        vec![
+            make_column(id, 0, "id", Type::Integer(8)),
+            make_column(id, 1, "name", Type::Text),
+        ],
+    )
+}
+
+/// Renames table `i` of `from` to `names[i]`.
+fn rename_tables(from: &[&str], names: &[&str]) -> (Schema, Schema, diff::RenameHints) {
+    let tables = |names: &[&str]| Schema {
+        tables: names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| id_and_name_table(id, name))
+            .collect(),
+    };
+    let mut hints = diff::RenameHints::new();
+    for id in 0..from.len() {
+        hints.add_table_hint(TableId(id), TableId(id));
+    }
+    (tables(from), tables(names), hints)
+}
+
+#[test]
+fn chained_table_renames_free_each_name_first() {
+    // `users` takes the name `people` gives up, so `people` must move first,
+    // although `users` comes first in the schema.
+    let (from, to, hints) = rename_tables(&["users", "people"], &["people", "humans"]);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        assert_eq!(
+            serialize_migration(&stmts, flavor),
+            [
+                "ALTER TABLE \"people\" RENAME TO \"humans\";",
+                "ALTER TABLE \"users\" RENAME TO \"people\";",
+            ],
+            "{flavor}"
+        );
+    }
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        [
+            "ALTER TABLE `people` RENAME TO `humans`;",
+            "ALTER TABLE `users` RENAME TO `people`;",
+        ]
+    );
+}
+
+#[test]
+fn swapped_table_names_go_through_a_temporary_name() {
+    let (from, to, hints) = rename_tables(&["users", "people"], &["people", "users"]);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        assert_eq!(
+            serialize_migration(&stmts, flavor),
+            [
+                "ALTER TABLE \"users\" RENAME TO \"_toasty_tmp_0\";",
+                "ALTER TABLE \"people\" RENAME TO \"users\";",
+                "ALTER TABLE \"_toasty_tmp_0\" RENAME TO \"people\";",
+            ],
+            "{flavor}"
+        );
+    }
+}
+
+#[test]
+fn renamed_table_changes_use_its_new_name_after_other_renames() {
+    // `users` becomes `people` while `people` becomes `humans`, and `users`
+    // gains a column, which must name the table `people` once both renames
+    // have run.
+    let (from, mut to, hints) = rename_tables(&["users", "people"], &["people", "humans"]);
+    to.tables[0]
+        .columns
+        .push(make_column(0, 2, "email", Type::Text));
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"people\" RENAME TO \"humans\";",
+            "ALTER TABLE \"users\" RENAME TO \"people\";",
+            "ALTER TABLE \"people\" ADD COLUMN \"email\" TEXT NOT NULL;",
+        ]
+    );
+}

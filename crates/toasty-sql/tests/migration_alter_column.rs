@@ -1176,6 +1176,109 @@ fn rename_table_and_change_primary_key_postgresql() {
     );
 }
 
+/// Builds `users` with an `id` key followed by the text columns `names`, and
+/// hints that column `from` became column `to` for each pair in `renames`.
+fn rename_columns(
+    from: &[&str],
+    to: &[&str],
+    renames: &[(usize, usize)],
+) -> (Schema, Schema, diff::RenameHints) {
+    let table = |names: &[&str]| {
+        let mut columns = vec![make_column(0, 0, "id", Type::Integer(8))];
+        columns.extend(
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| make_column(0, i + 1, name, Type::Text)),
+        );
+        Schema {
+            tables: vec![make_table(0, "users", columns)],
+        }
+    };
+    let id = |index: usize| ColumnId {
+        table: TableId(0),
+        index: index + 1,
+    };
+    let mut hints = diff::RenameHints::new();
+    for &(from, to) in renames {
+        hints.add_column_hint(id(from), id(to));
+    }
+    (table(from), table(to), hints)
+}
+
+#[test]
+fn chained_column_renames_free_each_name_first() {
+    // `a` takes the name `b` gives up, so `b` must move first.
+    let (from, to, hints) = rename_columns(&["a", "b"], &["c", "b"], &[(0, 1), (1, 0)]);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    for (flavor, capability) in [
+        ("sqlite", Capability::SQLITE),
+        ("postgresql", Capability::POSTGRESQL),
+    ] {
+        let stmts = MigrationStatement::from_diff(&diff, &capability);
+        assert_eq!(
+            serialize_migration(&stmts, flavor),
+            [
+                "ALTER TABLE \"users\" RENAME COLUMN \"b\" TO \"c\";",
+                "ALTER TABLE \"users\" RENAME COLUMN \"a\" TO \"b\";",
+            ],
+            "{flavor}"
+        );
+    }
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        [
+            "ALTER TABLE `users` CHANGE COLUMN `b` `c` TEXT NOT NULL;",
+            "ALTER TABLE `users` CHANGE COLUMN `a` `b` TEXT NOT NULL;",
+        ]
+    );
+}
+
+#[test]
+fn swapped_column_names_go_through_a_temporary_name() {
+    let (from, to, hints) = rename_columns(&["a", "b"], &["b", "a"], &[(0, 0), (1, 1)]);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" RENAME COLUMN \"a\" TO \"_toasty_tmp_0\";",
+            "ALTER TABLE \"users\" RENAME COLUMN \"b\" TO \"a\";",
+            "ALTER TABLE \"users\" RENAME COLUMN \"_toasty_tmp_0\" TO \"b\";",
+        ]
+    );
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        [
+            "ALTER TABLE `users` CHANGE COLUMN `a` `_toasty_tmp_0` TEXT NOT NULL;",
+            "ALTER TABLE `users` CHANGE COLUMN `b` `a` TEXT NOT NULL;",
+            "ALTER TABLE `users` CHANGE COLUMN `_toasty_tmp_0` `b` TEXT NOT NULL;",
+        ]
+    );
+}
+
+#[test]
+fn column_renamed_onto_a_dropped_name_runs_after_the_drop() {
+    // `full_name` comes first but takes the name of `name`, which is dropped.
+    let (from, to, hints) = rename_columns(&["full_name", "name"], &["name"], &[(0, 0)]);
+    let diff = diff::Schema::from(&from, &to, &hints);
+
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" DROP COLUMN \"name\";",
+            "ALTER TABLE \"users\" RENAME COLUMN \"full_name\" TO \"name\";",
+        ]
+    );
+}
+
 #[test]
 fn drop_primary_key_column_for_one_renamed_onto_its_name_sqlite_recreates_table() {
     // `id` is dropped and `uuid` renamed to `id` to become the key. The key
@@ -1269,6 +1372,44 @@ fn change_primary_key_to_added_auto_increment_column_mysql() {
             "ALTER TABLE `users` DROP PRIMARY KEY, ADD PRIMARY KEY (`id`);",
             "ALTER TABLE `users` CHANGE COLUMN `id` `id` BIGINT NOT NULL AUTO_INCREMENT;",
             "CREATE UNIQUE INDEX `index_users_by_email` ON `users` (`email`);",
+        ]
+    );
+}
+
+#[test]
+fn drop_primary_key_column_for_one_renamed_onto_its_name_postgresql() {
+    // `id` must stay until the key moves to the renamed `uuid`, but `uuid`
+    // takes its name first, so `id` moves to a temporary name until dropped.
+    let from = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "uuid", Type::Integer(8)),
+            ],
+        )],
+    };
+    let to = Schema {
+        tables: vec![make_table(
+            0,
+            "users",
+            vec![make_column(0, 0, "id", Type::Integer(8))],
+        )],
+    };
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_column_hint(from.tables[0].columns[1].id, to.tables[0].columns[0].id);
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TABLE \"users\" RENAME COLUMN \"id\" TO \"_toasty_tmp_0\";",
+            "ALTER TABLE \"users\" RENAME COLUMN \"uuid\" TO \"id\";",
+            "DO $toasty$ BEGIN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I, ADD PRIMARY KEY (%I)', 'users', (SELECT conname FROM pg_constraint WHERE conrelid = quote_ident('users')::regclass AND contype = 'p'), 'id'); END $toasty$;",
+            "ALTER TABLE \"users\" DROP COLUMN \"_toasty_tmp_0\";",
         ]
     );
 }
