@@ -31,6 +31,11 @@ impl Statement {
     /// Drops a index if it exists.
     ///
     /// This function _does_ add an `IF EXISTS` clause.
+    ///
+    /// # Panics
+    ///
+    /// Serializing the statement for MySQL panics: MySQL has no `IF EXISTS`
+    /// clause for `DROP INDEX`.
     pub fn drop_index_if_exists(index: &Index) -> Self {
         DropIndex {
             name: Name::from(&index.name[..]),

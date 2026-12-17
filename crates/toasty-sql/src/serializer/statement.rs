@@ -599,6 +599,21 @@ impl ToSql for &stmt::DropColumn {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
         let table = f.serializer.table(self.table);
         let table_name = Ident(&table.name);
+
+        // Only PostgreSQL and MariaDB accept `DROP COLUMN IF EXISTS`.
+        if self.if_exists {
+            match f.serializer.dialect {
+                Dialect::Sqlite => panic!(
+                    "SQLite does not support DROP COLUMN IF EXISTS; column={}",
+                    self.name
+                ),
+                Dialect::Mysql => panic!(
+                    "MySQL does not support DROP COLUMN IF EXISTS; column={}",
+                    self.name
+                ),
+                Dialect::Postgresql | Dialect::MariaDb => {}
+            }
+        }
         let if_exists = if self.if_exists { "IF EXISTS " } else { "" };
 
         // Create new expression scope to serialize the statement
@@ -610,6 +625,15 @@ impl ToSql for &stmt::DropColumn {
 
 impl ToSql for &stmt::DropIndex {
     fn to_sql(self, f: &mut super::Formatter<'_>) {
+        // MariaDB accepts `DROP INDEX IF EXISTS name ON table`; MySQL has no
+        // form of `DROP INDEX` that tolerates a missing index.
+        if self.if_exists && matches!(f.serializer.dialect, Dialect::Mysql) {
+            panic!(
+                "MySQL does not support DROP INDEX IF EXISTS; index={}",
+                self.name
+            );
+        }
+
         let if_exists = if self.if_exists { "IF EXISTS " } else { "" };
         fmt!(f, "DROP INDEX " if_exists self.name);
 

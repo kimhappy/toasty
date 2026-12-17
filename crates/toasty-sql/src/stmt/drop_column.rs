@@ -31,6 +31,11 @@ impl Statement {
     /// Drops a column from a table if it exists.
     ///
     /// This function _does_ add an `IF EXISTS` clause.
+    ///
+    /// # Panics
+    ///
+    /// Serializing the statement for SQLite or MySQL panics: neither has an
+    /// `IF EXISTS` clause for `DROP COLUMN`.
     pub fn drop_column_if_exists(column: &Column) -> Self {
         DropColumn {
             table: column.id.table,
