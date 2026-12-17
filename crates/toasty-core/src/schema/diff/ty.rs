@@ -1,3 +1,4 @@
+use super::Schema;
 use crate::schema::db;
 
 use hashbrown::HashSet;
@@ -40,12 +41,21 @@ impl<'a> Type<'a> {
     /// Computes the enum type diff between two schemas.
     ///
     /// Collects all named `TypeEnum` types from column definitions in both
-    /// schemas. A new name is a rename when the same columns use the type in
-    /// both schemas; otherwise, it creates a distinct type. A previous type
-    /// that no column uses any more, and that was not renamed, is dropped.
-    pub(super) fn diff(previous: &'a db::Schema, next: &'a db::Schema) -> Vec<Self> {
-        let prev_types = collect_named_enums(previous);
-        let next_types = collect_named_enums(next);
+    /// schemas. A new name is a rename when the same columns, following
+    /// table and column renames, use the type in both schemas; otherwise, it
+    /// creates a distinct type. A previous type that no column uses any more,
+    /// and that was not renamed, is dropped.
+    pub(super) fn diff(schema: &Schema<'a>) -> Vec<Self> {
+        let prev_types = collect_named_enums(schema.previous());
+        let next_types = collect_named_enums(schema.next());
+        let same_columns = |previous: &NamedEnum<'_>, next: &NamedEnum<'_>| {
+            previous.columns.len() == next.columns.len()
+                && previous.columns.iter().all(|&(id, list)| {
+                    schema
+                        .next_column(id)
+                        .is_some_and(|column| next.columns.contains(&(column.id, list)))
+                })
+        };
 
         let mut changes = Vec::new();
         let mut renamed = HashSet::new();
@@ -56,7 +66,7 @@ impl<'a> Type<'a> {
                     let rename = prev_types.iter().find(|(previous_name, previous_type)| {
                         !next_types.contains_key(*previous_name)
                             && !renamed.contains(*previous_name)
-                            && previous_type.columns == next_type.columns
+                            && same_columns(previous_type, next_type)
                             && next_type.ty.extends(previous_type.ty)
                     });
 
@@ -90,7 +100,8 @@ impl<'a> Type<'a> {
 
 struct NamedEnum<'a> {
     ty: &'a db::TypeEnum,
-    columns: HashSet<(&'a str, &'a str, bool)>,
+    /// The columns using the type, and whether each stores a list of it.
+    columns: HashSet<(db::ColumnId, bool)>,
 }
 
 /// Collects the named enum types `schema` uses, in the order their first
@@ -109,11 +120,7 @@ fn collect_named_enums(schema: &db::Schema) -> IndexMap<&str, NamedEnum<'_>> {
                         columns: HashSet::new(),
                     })
                     .columns
-                    .insert((
-                        table.name.as_str(),
-                        column.name.as_str(),
-                        matches!(column.storage_ty, db::Type::List(_)),
-                    ));
+                    .insert((column.id, matches!(column.storage_ty, db::Type::List(_))));
             }
         }
     }

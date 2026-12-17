@@ -32,7 +32,7 @@ impl<'a> Schema<'a> {
 
     /// Computes the enum type diff between the two schemas.
     pub fn types(&self) -> Vec<Type<'a>> {
-        Type::diff(self.previous(), self.next())
+        Type::diff(self)
     }
 
     /// Returns the table-level diff.
