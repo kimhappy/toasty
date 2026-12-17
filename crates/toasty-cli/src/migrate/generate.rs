@@ -206,45 +206,38 @@ fn ask_next_rename(
 /// tables and columns across renames via `rename_hints`, and anything absent
 /// from `previous` gets no comment.
 fn carry_comments(previous: &Schema, next: &mut Schema, rename_hints: &diff::RenameHints) {
-    for table in &mut next.tables {
-        table.comment = None;
-        for column in &mut table.columns {
-            column.comment = None;
+    let mut table_comments = Vec::new();
+    let mut column_comments = Vec::new();
+    for item in diff::Schema::from(previous, next, rename_hints).tables() {
+        match item {
+            diff::Table::Create(table) => {
+                table_comments.push((table.id, None));
+                column_comments.extend(table.columns.iter().map(|column| (column.id, None)));
+            }
+            diff::Table::Alter {
+                previous,
+                next,
+                columns,
+                ..
+            } => {
+                table_comments.push((next.id, previous.comment.clone()));
+                column_comments.extend(columns.iter().filter_map(|item| match item {
+                    diff::Column::Add(column) => Some((column.id, None)),
+                    diff::Column::Alter { previous, next } => {
+                        Some((next.id, previous.comment.clone()))
+                    }
+                    diff::Column::Drop(_) => None,
+                }));
+            }
+            diff::Table::Drop(_) => {}
         }
     }
 
-    for previous_table in &previous.tables {
-        let next_table_index = rename_hints
-            .get_table(previous_table.id)
-            .map(|id| id.0)
-            .or_else(|| {
-                next.tables
-                    .iter()
-                    .position(|table| table.name == previous_table.name)
-            });
-        let Some(next_table_index) = next_table_index else {
-            continue;
-        };
-        let next_table = &mut next.tables[next_table_index];
-        next_table.comment.clone_from(&previous_table.comment);
-
-        for previous_column in &previous_table.columns {
-            let next_column_index = rename_hints
-                .get_column(previous_column.id)
-                .filter(|id| id.table == next_table.id)
-                .map(|id| id.index)
-                .or_else(|| {
-                    next_table
-                        .columns
-                        .iter()
-                        .position(|column| column.name == previous_column.name)
-                });
-            if let Some(next_column_index) = next_column_index {
-                next_table.columns[next_column_index]
-                    .comment
-                    .clone_from(&previous_column.comment);
-            }
-        }
+    for (id, comment) in table_comments {
+        next.table_mut(id).comment = comment;
+    }
+    for (id, comment) in column_comments {
+        next.table_mut(id.table).columns[id.index].comment = comment;
     }
 }
 
@@ -505,6 +498,33 @@ mod tests {
             comments(&next),
             (Some("Managed table"), Some("Managed column"))
         );
+    }
+
+    #[test]
+    fn carry_comments_follows_a_rename_onto_a_dropped_table_name() {
+        // `users` is renamed to `people`, while the old `people` is dropped:
+        // the next `people` keeps the comments of `users`.
+        let mut previous = schema(Some("Users"), Some("User email"));
+        let mut people = schema(Some("Old people"), Some("Old email"))
+            .tables
+            .remove(0);
+        people.id = TableId(1);
+        people.name = "people".to_string();
+        for column in &mut people.columns {
+            column.id.table = TableId(1);
+        }
+        people.primary_key.columns[0].table = TableId(1);
+        people.primary_key.index.table = TableId(1);
+        previous.tables.push(people);
+
+        let mut next = schema(Some("Declared"), Some("Declared"));
+        next.tables[0].name = "people".to_string();
+        let mut hints = diff::RenameHints::new();
+        hints.add_table_hint(TableId(0), TableId(0));
+
+        carry_comments(&previous, &mut next, &hints);
+
+        assert_eq!(comments(&next), (Some("Users"), Some("User email")));
     }
 
     #[test]
