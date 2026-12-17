@@ -321,6 +321,13 @@ fn order_renames<T: Copy>(mut pending: Vec<Rename<T>>, taken: &HashSet<&str>) ->
     steps
 }
 
+fn variant_names(ty: &TypeEnum) -> Vec<&str> {
+    ty.variants
+        .iter()
+        .map(|variant| variant.name.as_str())
+        .collect()
+}
+
 /// Generates the SQL [`Migration`] for a schema diff in the dialect named by
 /// `capability.sql`. PostgreSQL gets one batch; other dialects get breakpoint
 /// markers so drivers can execute one statement at a time.
@@ -330,7 +337,8 @@ fn order_renames<T: Copy>(mut pending: Vec<Rename<T>>, taken: &HashSet<&str>) ->
 ///
 /// # Panics
 ///
-/// Panics if `capability.sql` is `None`.
+/// Panics if `capability.sql` is `None`, or for the reasons listed on
+/// [`MigrationStatement::from_diff`].
 pub fn generate_migration(
     schema_diff: &diff::Schema<'_>,
     capability: &Capability,
@@ -382,6 +390,9 @@ impl<'a> MigrationStatement<'a> {
     ///
     /// Panics if the diff changes a column between a list and a single value
     /// in a way [`generate_migration`] rejects.
+    ///
+    /// Panics if the database has named enum types and existing variants of
+    /// one were removed, reordered or renamed: only appending is supported.
     pub fn from_diff(schema_diff: &'a diff::Schema<'a>, capability: &Capability) -> Vec<Self> {
         if let Some(dialect) = capability.sql
             && let Err(err) = check_list_conversions(schema_diff, dialect)
@@ -422,14 +433,23 @@ impl<'a> MigrationStatement<'a> {
                             Cow::Borrowed(schema_diff.previous()),
                         ));
                     }
-                    diff::Type::AddVariants { ty, added } => {
-                        let type_name = ty.name.as_deref().expect("named enum type");
-                        for variant in added {
+                    diff::Type::ChangeVariants { previous, next } if next.extends(previous) => {
+                        let type_name = next.name.as_deref().expect("named enum type");
+                        for variant in &next.variants[previous.variants.len()..] {
                             result.push(Self::new(
                                 Statement::alter_type_add_value(type_name, variant),
                                 Cow::Borrowed(schema_diff.next()),
                             ));
                         }
+                    }
+                    diff::Type::ChangeVariants { previous, next } => {
+                        panic!(
+                            "enum type `{}`: variants changed from {:?} to {:?}; PostgreSQL \
+                             only supports appending variants to an existing enum type",
+                            next.name.as_deref().expect("named enum type"),
+                            variant_names(previous),
+                            variant_names(next),
+                        );
                     }
                     // Dropped once the table changes no longer reference it.
                     diff::Type::Drop(_) => {}

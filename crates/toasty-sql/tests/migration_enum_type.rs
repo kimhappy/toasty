@@ -276,7 +276,7 @@ fn add_multiple_variants_postgresql() {
 // --- Error: variant removal ---
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "PostgreSQL only supports appending variants")]
 fn remove_variant_is_error() {
     let status_v1 = make_enum_type("status", &["pending", "active", "done"]);
     let status_v2 = make_enum_type("status", &["pending", "active"]);
@@ -310,7 +310,7 @@ fn remove_variant_is_error() {
 // --- Error: variant reorder ---
 
 #[test]
-#[should_panic]
+#[should_panic(expected = "PostgreSQL only supports appending variants")]
 fn reorder_variant_is_error() {
     let status_v1 = make_enum_type("status", &["pending", "active", "done"]);
     let status_v2 = make_enum_type("status", &["active", "pending", "done"]);
@@ -781,5 +781,39 @@ fn drop_enum_column_without_named_types_mysql() {
     assert_eq!(
         serialize_migration(&stmts, "mysql"),
         ["ALTER TABLE `tasks` DROP COLUMN `status`;"]
+    );
+}
+
+// --- Variant changes PostgreSQL cannot express are column changes elsewhere ---
+
+#[test]
+fn remove_variant_mysql() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::MYSQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "mysql"),
+        ["ALTER TABLE `tasks` CHANGE COLUMN `status` `status` ENUM('a') NOT NULL;"]
+    );
+}
+
+#[test]
+fn reorder_variants_sqlite() {
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type("status", &["b", "a"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    let create = sql.iter().find(|s| s.starts_with("CREATE TABLE")).unwrap();
+    assert!(
+        create.contains("CHECK (\"status\" IN ('b', 'a'))"),
+        "got: {sql:?}"
     );
 }

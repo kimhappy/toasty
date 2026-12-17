@@ -231,9 +231,11 @@ statement. The migration generator takes advantage of this — a
 property change emits one statement, not several. PostgreSQL needs
 one statement per property; MySQL does not.
 
-**Enum types live inline on the column.** Adding a variant emits an
-`ALTER TABLE ... MODIFY COLUMN` against the column whose type is the
-enum. There is no separate `CREATE TYPE` step.
+**Enum types live inline on the column.** Adding, removing, or
+reordering a variant emits an `ALTER TABLE ... CHANGE COLUMN` that
+restates the column's `ENUM` with the new variant list. There is no
+separate `CREATE TYPE` step. Under strict SQL mode, MySQL's default, a
+row holding a removed variant fails the migration.
 
 The migration tooling does not yet manage zero-downtime online
 migrations on MySQL (`pt-online-schema-change`-style copy and swap,

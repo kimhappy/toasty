@@ -193,6 +193,9 @@ insert.
 **[Embedded enums](./embedded-types.md) become `TEXT` plus a `CHECK`.**
 SQLite has no `ENUM` type. Each variant stores as its name, and the
 column carries a `CHECK` constraint listing the allowed values.
+Adding, removing, or reordering a variant changes that constraint, so
+the migration rebuilds the table (see [Migrations](#migrations)); a
+row holding a removed variant fails the migration.
 
 ## Behavior specific to SQLite
 

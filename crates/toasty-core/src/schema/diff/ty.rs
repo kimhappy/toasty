@@ -23,12 +23,16 @@ pub enum Type<'a> {
     /// A named enum type is no longer used by any column and must be dropped.
     Drop(&'a db::TypeEnum),
 
-    /// An existing named enum type has new variants appended.
-    AddVariants {
-        /// The enum type after the change (contains all variants).
-        ty: &'a db::TypeEnum,
-        /// Only the newly added variants.
-        added: Vec<&'a db::EnumVariant>,
+    /// The variants of an existing named enum type changed. When `next`
+    /// [extends](db::TypeEnum::extends) `previous`, new variants were only
+    /// appended; otherwise, existing ones were removed, reordered or renamed.
+    ///
+    /// Follows the [`Rename`](Self::Rename) of a type that is renamed as well.
+    ChangeVariants {
+        /// The enum type before the change, under its name before any rename.
+        previous: &'a db::TypeEnum,
+        /// The enum type after the change.
+        next: &'a db::TypeEnum,
     },
 }
 
@@ -39,11 +43,6 @@ impl<'a> Type<'a> {
     /// schemas. A new name is a rename when the same columns use the type in
     /// both schemas; otherwise, it creates a distinct type. A previous type
     /// that no column uses any more, and that was not renamed, is dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics if existing variants were removed or reordered. Callers should
-    /// validate schema transitions before computing the diff.
     pub(super) fn diff(previous: &'a db::Schema, next: &'a db::Schema) -> Vec<Self> {
         let prev_types = collect_named_enums(previous);
         let next_types = collect_named_enums(next);
@@ -58,7 +57,7 @@ impl<'a> Type<'a> {
                         !next_types.contains_key(*previous_name)
                             && !renamed.contains(*previous_name)
                             && previous_type.columns == next_type.columns
-                            && variants_are_prefix(previous_type.ty, next_type.ty)
+                            && next_type.ty.extends(previous_type.ty)
                     });
 
                     if let Some((previous_name, previous_type)) = rename {
@@ -67,13 +66,13 @@ impl<'a> Type<'a> {
                             next: next_type.ty,
                         });
                         renamed.insert(*previous_name);
-                        add_variants(&mut changes, name, previous_type.ty, next_type.ty);
+                        variant_changes(&mut changes, previous_type.ty, next_type.ty);
                     } else {
                         changes.push(Self::Create(next_type.ty));
                     }
                 }
                 Some(previous_type) => {
-                    add_variants(&mut changes, name, previous_type.ty, next_type.ty)
+                    variant_changes(&mut changes, previous_type.ty, next_type.ty)
                 }
             }
         }
@@ -121,42 +120,12 @@ fn collect_named_enums(schema: &db::Schema) -> IndexMap<&str, NamedEnum<'_>> {
     result
 }
 
-fn variants_are_prefix(previous: &db::TypeEnum, next: &db::TypeEnum) -> bool {
-    previous.variants.len() <= next.variants.len()
-        && previous
-            .variants
-            .iter()
-            .zip(&next.variants)
-            .all(|(previous, next)| previous.name == next.name)
-}
-
-fn add_variants<'a>(
+fn variant_changes<'a>(
     changes: &mut Vec<Type<'a>>,
-    name: &str,
     previous: &'a db::TypeEnum,
     next: &'a db::TypeEnum,
 ) {
-    assert!(
-        next.variants.len() >= previous.variants.len(),
-        "enum type `{name}`: removing variants is not supported; previous had {} variants, next has {}",
-        previous.variants.len(),
-        next.variants.len()
-    );
-
-    for (i, (previous, next)) in previous.variants.iter().zip(&next.variants).enumerate() {
-        assert!(
-            previous.name == next.name,
-            "enum type `{name}`: variant at position {i} changed from `{}` to `{}`; \
-             reordering or renaming variants is not supported",
-            previous.name,
-            next.name
-        );
-    }
-
-    if next.variants.len() > previous.variants.len() {
-        changes.push(Type::AddVariants {
-            ty: next,
-            added: next.variants[previous.variants.len()..].iter().collect(),
-        });
+    if previous.variants != next.variants {
+        changes.push(Type::ChangeVariants { previous, next });
     }
 }
