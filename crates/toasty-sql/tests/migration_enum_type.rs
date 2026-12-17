@@ -273,11 +273,10 @@ fn add_multiple_variants_postgresql() {
     assert_eq!(sql[1], "ALTER TYPE \"status\" ADD VALUE 'done';");
 }
 
-// --- Error: variant removal ---
+// --- PostgreSQL: changing existing variants recreates the type ---
 
 #[test]
-#[should_panic(expected = "PostgreSQL only supports appending variants")]
-fn remove_variant_is_error() {
+fn remove_variant_recreates_type_postgresql() {
     let status_v1 = make_enum_type("status", &["pending", "active", "done"]);
     let status_v2 = make_enum_type("status", &["pending", "active"]);
 
@@ -304,14 +303,21 @@ fn remove_variant_is_error() {
 
     let hints = diff::RenameHints::new();
     let diff = diff::Schema::from(&from, &to, &hints);
-    MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"_toasty_old_status\";",
+            "CREATE TYPE \"status\" AS ENUM ('pending', 'active');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\" USING \"status\"::TEXT::\"status\";",
+            "DROP TYPE \"_toasty_old_status\";",
+        ]
+    );
 }
 
-// --- Error: variant reorder ---
-
 #[test]
-#[should_panic(expected = "PostgreSQL only supports appending variants")]
-fn reorder_variant_is_error() {
+fn reorder_variant_recreates_type_postgresql() {
     let status_v1 = make_enum_type("status", &["pending", "active", "done"]);
     let status_v2 = make_enum_type("status", &["active", "pending", "done"]);
 
@@ -338,7 +344,66 @@ fn reorder_variant_is_error() {
 
     let hints = diff::RenameHints::new();
     let diff = diff::Schema::from(&from, &to, &hints);
-    MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"_toasty_old_status\";",
+            "CREATE TYPE \"status\" AS ENUM ('active', 'pending', 'done');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\" USING \"status\"::TEXT::\"status\";",
+            "DROP TYPE \"_toasty_old_status\";",
+        ]
+    );
+}
+
+#[test]
+fn rename_variant_recreates_type_for_array_column_postgresql() {
+    let from = tasks_with_status(Some(Type::List(Box::new(Type::Enum(make_enum_type(
+        "status",
+        &["a", "b"],
+    ))))));
+    let to = tasks_with_status(Some(Type::List(Box::new(Type::Enum(make_enum_type(
+        "status",
+        &["a", "c"],
+    ))))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"_toasty_old_status\";",
+            "CREATE TYPE \"status\" AS ENUM ('a', 'c');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\"[] USING \"status\"::TEXT[]::\"status\"[];",
+            "DROP TYPE \"_toasty_old_status\";",
+        ]
+    );
+}
+
+#[test]
+fn recreate_enum_type_with_a_long_name_postgresql() {
+    let name = "a".repeat(55);
+    let from = tasks_with_status(Some(Type::Enum(make_enum_type(&name, &["a", "b"]))));
+    let to = tasks_with_status(Some(Type::Enum(make_enum_type(&name, &["b"]))));
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            format!("ALTER TYPE \"{name}\" RENAME TO \"_toasty_old_0\";"),
+            format!("CREATE TYPE \"{name}\" AS ENUM ('b');"),
+            format!(
+                "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"{name}\" USING \"status\"::TEXT::\"{name}\";"
+            ),
+            "DROP TYPE \"_toasty_old_0\";".to_string(),
+        ]
+    );
 }
 
 // --- SQLite: CREATE TABLE with CHECK constraint ---
@@ -899,6 +964,45 @@ fn rename_enum_type_is_noop_mysql() {
     assert!(rename_enum_type_statements(&Capability::MYSQL, "mysql").is_empty());
 }
 
+// --- PostgreSQL: enum type recreation alongside table and column renames ---
+
+#[test]
+fn recreate_enum_type_in_renamed_table_postgresql() {
+    let table = |name, variants| Schema {
+        tables: vec![make_table(
+            0,
+            name,
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(
+                    0,
+                    1,
+                    "status",
+                    Type::Enum(make_enum_type("status", variants)),
+                ),
+            ],
+        )],
+    };
+    let from = table("tasks", &["a", "b"]);
+    let to = table("jobs", &["b", "c"]);
+
+    let mut hints = diff::RenameHints::new();
+    hints.add_table_hint(TableId(0), TableId(0));
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::POSTGRESQL);
+
+    assert_eq!(
+        serialize_migration(&stmts, "postgresql"),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"_toasty_old_status\";",
+            "CREATE TYPE \"status\" AS ENUM ('b', 'c');",
+            "ALTER TABLE \"tasks\" RENAME TO \"jobs\";",
+            "ALTER TABLE \"jobs\" ALTER COLUMN \"status\" TYPE \"status\" USING \"status\"::TEXT::\"status\";",
+            "DROP TYPE \"_toasty_old_status\";",
+        ]
+    );
+}
+
 fn migrate_postgresql(from: &Schema, to: &Schema, hints: &diff::RenameHints) -> Vec<String> {
     let diff = diff::Schema::from(from, to, hints);
     serialize_migration(
@@ -945,5 +1049,36 @@ fn rename_enum_column_without_ddl_on_its_type_sqlite() {
             "sqlite"
         ),
         ["ALTER TABLE \"tasks\" RENAME COLUMN \"status\" TO \"state\";"]
+    );
+}
+
+#[test]
+fn recreate_extended_enum_type_a_column_converts_into_postgresql() {
+    // PostgreSQL rejects a value that `ADD VALUE` added in the same
+    // transaction, and `legacy` may already hold `b`.
+    let status = |variants: &[&str]| Type::Enum(make_enum_type("status", variants));
+    let schema = |status_ty, legacy_ty| Schema {
+        tables: vec![make_table(
+            0,
+            "tasks",
+            vec![
+                make_column(0, 0, "id", Type::Integer(8)),
+                make_column(0, 1, "status", status_ty),
+                make_column(0, 2, "legacy", legacy_ty),
+            ],
+        )],
+    };
+    let from = schema(status(&["a"]), Type::Text);
+    let to = schema(status(&["a", "b"]), status(&["a", "b"]));
+
+    assert_eq!(
+        migrate_postgresql(&from, &to, &diff::RenameHints::new()),
+        [
+            "ALTER TYPE \"status\" RENAME TO \"_toasty_old_status\";",
+            "CREATE TYPE \"status\" AS ENUM ('a', 'b');",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"status\" TYPE \"status\" USING \"status\"::TEXT::\"status\";",
+            "ALTER TABLE \"tasks\" ALTER COLUMN \"legacy\" TYPE \"status\" USING \"legacy\"::TEXT::\"status\";",
+            "DROP TYPE \"_toasty_old_status\";",
+        ]
     );
 }

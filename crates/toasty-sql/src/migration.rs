@@ -281,6 +281,9 @@ fn order_renames<T: Copy>(mut pending: Vec<Rename<T>>, taken: &HashSet<&str>) ->
     steps
 }
 
+/// PostgreSQL truncates longer identifiers.
+const MAX_IDENTIFIER_BYTES: usize = 63;
+
 /// The enum type DDL of a migration, which runs before any table change on
 /// a database with named enum types.
 struct EnumTypeChanges {
@@ -320,7 +323,12 @@ impl EnumTypeChanges {
         column
     }
 
-    /// Plans the DDL for the type diff.
+    /// Plans the DDL for the type diff. A type whose existing variants change
+    /// is recreated: the old type is renamed aside, the new one created and
+    /// the old one dropped once its columns are converted through text.
+    /// PostgreSQL forbids using a value `ADD VALUE` added before the
+    /// transaction commits, so a type that a column converts into is
+    /// recreated rather than extended as well.
     fn new(schema_diff: &diff::Schema<'_>, capability: &Capability) -> Self {
         let mut changes = EnumTypeChanges {
             named: capability.named_enum_types,
@@ -332,6 +340,19 @@ impl EnumTypeChanges {
             return changes;
         }
 
+        let mut taken: HashSet<String> = [schema_diff.previous(), schema_diff.next()]
+            .into_iter()
+            .flat_map(|schema| &schema.tables)
+            .flat_map(|table| {
+                std::iter::once(table.name.clone()).chain(
+                    table
+                        .columns
+                        .iter()
+                        .filter_map(|column| column.storage_ty.named_enum()?.name.clone()),
+                )
+            })
+            .collect();
+
         for item in schema_diff.types() {
             match item {
                 diff::Type::Create(ty) => changes.push(Statement::create_enum_type(ty)),
@@ -341,7 +362,9 @@ impl EnumTypeChanges {
                         .current
                         .insert(type_name(previous).to_string(), next.clone());
                 }
-                diff::Type::ChangeVariants { previous, next } if next.extends(previous) => {
+                diff::Type::ChangeVariants { previous, next }
+                    if next.extends(previous) && !converted_into(schema_diff, previous, next) =>
+                {
                     for variant in &next.variants[previous.variants.len()..] {
                         changes.push(Statement::alter_type_add_value(type_name(next), variant));
                     }
@@ -350,13 +373,7 @@ impl EnumTypeChanges {
                         .insert(type_name(previous).to_string(), next.clone());
                 }
                 diff::Type::ChangeVariants { previous, next } => {
-                    panic!(
-                        "enum type `{}`: variants changed from {:?} to {:?}; PostgreSQL \
-                         only supports appending variants to an existing enum type",
-                        type_name(next),
-                        variant_names(previous),
-                        variant_names(next),
-                    );
+                    changes.recreate(previous, next, &mut taken)
                 }
                 diff::Type::Drop(ty) => changes.dropped.push(type_name(ty).to_string()),
             }
@@ -367,17 +384,59 @@ impl EnumTypeChanges {
     fn push(&mut self, statement: Statement) {
         self.statements.push(statement);
     }
+
+    /// Moves the type `next` is named after, `previous` before any rename,
+    /// aside and creates `next` in its place.
+    fn recreate(&mut self, previous: &TypeEnum, next: &TypeEnum, taken: &mut HashSet<String>) {
+        let name = type_name(next);
+        let aside = std::iter::once(format!("_toasty_old_{name}"))
+            .chain((0..).map(|n| format!("_toasty_old_{n}")))
+            .find(|aside| aside.len() <= MAX_IDENTIFIER_BYTES && !taken.contains(aside))
+            .expect("an unused type name");
+        taken.insert(aside.clone());
+
+        self.push(Statement::rename_type(name, &aside));
+        self.push(Statement::create_enum_type(next));
+        self.current.insert(
+            type_name(previous).to_string(),
+            TypeEnum {
+                name: Some(aside.clone()),
+                variants: previous.variants.clone(),
+            },
+        );
+        self.dropped.push(aside);
+    }
 }
 
 fn type_name(ty: &TypeEnum) -> &str {
     ty.name.as_deref().expect("named enum type")
 }
 
-fn variant_names(ty: &TypeEnum) -> Vec<&str> {
-    ty.variants
+/// Returns `true` if an existing column converts from another type into
+/// `next`, the enum type that `previous` becomes.
+fn converted_into(schema_diff: &diff::Schema<'_>, previous: &TypeEnum, next: &TypeEnum) -> bool {
+    let stores = |column: &Column, ty: &TypeEnum| {
+        column
+            .storage_ty
+            .named_enum()
+            .is_some_and(|stored| stored.name == ty.name)
+    };
+
+    schema_diff
+        .tables()
         .iter()
-        .map(|variant| variant.name.as_str())
-        .collect()
+        .filter_map(|table| match table {
+            diff::Table::Alter { columns, .. } => Some(columns),
+            _ => None,
+        })
+        .flatten()
+        .any(|item| {
+            matches!(
+                item,
+                diff::Column::Alter { previous: from, next: to }
+                    if stores(to, next) && !stores(from, previous)
+            )
+        })
 }
 
 /// Generates the SQL [`Migration`] for a schema diff in the dialect named by
@@ -389,8 +448,7 @@ fn variant_names(ty: &TypeEnum) -> Vec<&str> {
 ///
 /// # Panics
 ///
-/// Panics if `capability.sql` is `None`, or for the reasons listed on
-/// [`MigrationStatement::from_diff`].
+/// Panics if `capability.sql` is `None`.
 pub fn generate_migration(
     schema_diff: &diff::Schema<'_>,
     capability: &Capability,
@@ -443,9 +501,6 @@ impl<'a> MigrationStatement<'a> {
     ///
     /// Panics if the diff changes a column between a list and a single value
     /// in a way [`generate_migration`] rejects.
-    ///
-    /// Panics if the database has named enum types and existing variants of
-    /// one were removed, reordered or renamed: only appending is supported.
     pub fn from_diff(schema_diff: &'a diff::Schema<'a>, capability: &Capability) -> Vec<Self> {
         if let Some(dialect) = capability.sql
             && let Err(err) = check_list_conversions(schema_diff, dialect)

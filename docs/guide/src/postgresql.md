@@ -179,10 +179,16 @@ anchored `LIKE 'prefix%'`.
 **Named enum types.** An [`embed`-tagged Rust enum](./embedded-types.md)
 maps to a real PostgreSQL enum type created with `CREATE TYPE ... AS
 ENUM`. Adding a new variant requires an `ALTER TYPE ... ADD VALUE`,
-which the migration generator handles. Append new variants after the
-existing ones: the generator rejects removing, reordering, or renaming
-the variants of an existing enum type. Once no column uses an enum type
-any more, the generator drops it with `DROP TYPE`.
+which the migration generator handles. PostgreSQL cannot remove,
+reorder, or rename the variants of an existing enum type, so for such a
+change the generator renames the old type aside, creates the new one,
+converts each column through the text label, and drops the old type. A
+row holding a variant that no longer exists fails the migration.
+PostgreSQL also rejects a value added with `ADD VALUE` until the
+transaction commits, so when a column of another type becomes the
+extended enum type in the same migration, the generator recreates the
+type the same way. Once no column uses an enum type any more, the
+generator drops it with `DROP TYPE`.
 
 **Row-level locking.** Generated [transactions](./transactions.md) can
 use `SELECT ... FOR UPDATE` to lock rows for the duration of a
