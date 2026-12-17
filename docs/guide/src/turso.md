@@ -352,3 +352,6 @@ statement failure rolls the migration back. The migration generator
 emits the same SQLite-compatible DDL as the SQLite driver, including
 the same six-step rebuild for unsupported `ALTER COLUMN`s. See
 [SQLite migrations](./sqlite.md#migrations) for the mechanics.
+Unlike SQLite, Turso applies `PRAGMA foreign_keys` inside the
+transaction, so on embedded connections the driver restores the
+connection's foreign key setting after every migration.

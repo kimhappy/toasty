@@ -1206,6 +1206,20 @@ impl fmt::Debug for Connection {
 }
 
 impl Connection {
+    /// Whether this embedded connection enforces foreign keys. `None` on the
+    /// serverless transport: the server may replace its stream between
+    /// requests, so a pragma set there cannot be relied on afterwards.
+    async fn foreign_keys(&self) -> Result<Option<bool>> {
+        if self.conn.is_serverless() {
+            return Ok(None);
+        }
+
+        let mut rows = self.conn.query("PRAGMA foreign_keys", vec![]).await?;
+        let row = rows.next().await?;
+        let value = row.map(|row| row.get_value(0)).transpose()?;
+        Ok(Some(matches!(value, Some(TursoValue::Integer(1)))))
+    }
+
     async fn exec_sql(
         &mut self,
         sql_str: &str,
@@ -1394,7 +1408,16 @@ impl toasty_core::driver::Connection for Connection {
             ],
         ));
 
-        retry_while_busy(|| self.conn.transactional_batch(&stmts)).await
+        // Unlike SQLite, Turso applies `PRAGMA foreign_keys` inside a
+        // transaction, so a table rebuild's closing `PRAGMA foreign_keys = ON`
+        // would leave enforcement on for a connection that had it off.
+        let foreign_keys = self.foreign_keys().await?;
+        let result = retry_while_busy(|| self.conn.transactional_batch(&stmts)).await;
+        let Some(on) = foreign_keys else {
+            return result;
+        };
+        let value = if on { "ON" } else { "OFF" };
+        result.and(self.conn.pragma_update("foreign_keys", value).await)
     }
 }
 
@@ -1724,3 +1747,6 @@ mod sync_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod migration_tests;
