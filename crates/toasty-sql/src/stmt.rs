@@ -17,7 +17,7 @@ mod column_def;
 pub use column_def::ColumnDef;
 
 mod copy_table;
-pub use copy_table::CopyTable;
+pub use copy_table::{CopySource, CopyTable};
 
 mod create_index;
 pub use create_index::CreateIndex;
@@ -61,6 +61,9 @@ pub use set_table_comment::SetTableComment;
 mod table_name;
 pub use table_name::TableName;
 
+mod wrap_in_list;
+pub use wrap_in_list::{OnNull, WrapColumnInList, WrapInList};
+
 pub use toasty_core::stmt::*;
 
 /// A SQL statement, covering both DDL (schema changes) and DML (data manipulation).
@@ -98,6 +101,8 @@ pub enum Statement {
     SetColumnComment(SetColumnComment),
     /// Set or remove a table comment.
     SetTableComment(SetTableComment),
+    /// Store every value of a column as a one-element list of it.
+    WrapColumnInList(WrapColumnInList),
     /// A DELETE statement.
     Delete(Delete),
     /// An INSERT statement.

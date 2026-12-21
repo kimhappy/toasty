@@ -1,15 +1,114 @@
 use std::{borrow::Cow, collections::HashSet};
 
 use toasty_core::{
+    Error, Result,
     driver::{Capability, Dialect},
     schema::{
         db::{Column, ColumnId, Index, IndexId, Migration, Schema, Table, TableId, Type, TypeEnum},
         diff,
     },
+    stmt,
 };
 
 use crate::Serializer;
-use crate::stmt::{AlterColumnChanges, AlterTable, AlterTableAction, DropTable, Name, Statement};
+use crate::stmt::{
+    AlterColumnChanges, AlterTable, AlterTableAction, CopySource, DropTable, Name, OnNull,
+    Statement, WrapInList,
+};
+
+/// Returns `true` if `next` turns `previous`, a single value, into a list:
+/// the migration carries each value over as a one-element list.
+fn wraps_in_list(previous: &Column, next: &Column) -> bool {
+    !matches!(previous.storage_ty, Type::List(_)) && matches!(next.storage_ty, Type::List(_))
+}
+
+/// The one-element list each value of `previous`, named `name` at this point
+/// of the migration, becomes in `next`.
+fn wrap_in_list(name: &str, previous: &Column, next: &Column) -> WrapInList {
+    WrapInList {
+        column: Name::from(name),
+        element: previous.ty.clone(),
+        on_null: previous.nullable.then_some(if next.nullable {
+            OnNull::Null
+        } else {
+            OnNull::EmptyList
+        }),
+    }
+}
+
+/// Returns `true` if a JSON list column built by SQL from a column of type
+/// `ty` holds the same JSON toasty writes for a list of `ty`.
+fn json_list_element(ty: &stmt::Type) -> bool {
+    matches!(
+        ty,
+        stmt::Type::String
+            | stmt::Type::I8
+            | stmt::Type::I16
+            | stmt::Type::I32
+            | stmt::Type::I64
+            | stmt::Type::U8
+            | stmt::Type::U16
+            | stmt::Type::U32
+    )
+}
+
+/// Rejects a change of a column of `table` between a list and a single value
+/// whose data the migration cannot carry over. A single value becomes a
+/// one-element list when the list holds values of its type; a list never
+/// becomes a single value, which would lose every element but one.
+fn check_list_conversion(
+    table: &str,
+    previous: &Column,
+    next: &Column,
+    dialect: Dialect,
+) -> Result<()> {
+    let from_list = matches!(previous.storage_ty, Type::List(_));
+    let to_list = matches!(next.storage_ty, Type::List(_));
+    let column = format!("`{table}.{}`", next.name);
+    if from_list && !to_list {
+        return Err(Error::unsupported_feature(format!(
+            "cannot migrate column {column} from a list to a single value, which would lose \
+             every element but one; add a new column and move the data by hand"
+        )));
+    }
+    if !from_list && to_list {
+        if next.ty != stmt::Type::List(Box::new(previous.ty.clone())) {
+            return Err(Error::unsupported_feature(format!(
+                "cannot migrate column {column} from {:?} to {:?}: a column only becomes a list \
+                 of its own type",
+                previous.ty, next.ty
+            )));
+        }
+        if dialect != Dialect::Postgresql && !json_list_element(&previous.ty) {
+            return Err(Error::unsupported_feature(format!(
+                "cannot migrate column {column} from {:?} to a list of it on {dialect:?}, \
+                 which only converts strings and integers into a JSON list",
+                previous.ty
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects every column change of `schema_diff` that
+/// [`check_list_conversion`] rejects.
+fn check_list_conversions(schema_diff: &diff::Schema<'_>, dialect: Dialect) -> Result<()> {
+    for table in schema_diff.tables() {
+        let diff::Table::Alter { next, columns, .. } = table else {
+            continue;
+        };
+        for item in columns {
+            if let diff::Column::Alter {
+                previous,
+                next: column,
+            } = item
+            {
+                check_list_conversion(&next.name, previous, column, dialect)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Returns `true` if a named enum change is handled at the type level and
 /// should not produce column-level DDL.
@@ -226,13 +325,20 @@ fn order_renames<T: Copy>(mut pending: Vec<Rename<T>>, taken: &HashSet<&str>) ->
 /// `capability.sql`. PostgreSQL gets one batch; other dialects get breakpoint
 /// markers so drivers can execute one statement at a time.
 ///
+/// Returns an error if the diff changes a column between a list and a single
+/// value in a way that would lose or corrupt its data.
+///
 /// # Panics
 ///
 /// Panics if `capability.sql` is `None`.
-pub fn generate_migration(schema_diff: &diff::Schema<'_>, capability: &Capability) -> Migration {
+pub fn generate_migration(
+    schema_diff: &diff::Schema<'_>,
+    capability: &Capability,
+) -> Result<Migration> {
     let dialect = capability
         .sql
         .expect("cannot generate a SQL migration for a non-SQL capability");
+    check_list_conversions(schema_diff, dialect)?;
 
     let statements = MigrationStatement::from_diff(schema_diff, capability);
 
@@ -241,12 +347,12 @@ pub fn generate_migration(schema_diff: &diff::Schema<'_>, capability: &Capabilit
         .map(|stmt| Serializer::new(dialect, stmt.schema()).serialize(stmt.statement()))
         .collect();
 
-    match dialect {
+    Ok(match dialect {
         Dialect::Postgresql => Migration::new_sql(sql_strings.join("\n")),
         Dialect::Sqlite | Dialect::Mysql | Dialect::MariaDb => {
             Migration::new_sql_with_breakpoints(&sql_strings)
         }
-    }
+    })
 }
 
 /// A migration step pairing a DDL [`Statement`] with the [`Schema`] it applies against.
@@ -271,7 +377,18 @@ impl<'a> MigrationStatement<'a> {
     /// TYPE) are emitted before table changes. On databases that lack
     /// `ALTER COLUMN` support (e.g. SQLite), column type changes trigger a
     /// full table recreation sequence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the diff changes a column between a list and a single value
+    /// in a way [`generate_migration`] rejects.
     pub fn from_diff(schema_diff: &'a diff::Schema<'a>, capability: &Capability) -> Vec<Self> {
+        if let Some(dialect) = capability.sql
+            && let Err(err) = check_list_conversions(schema_diff, dialect)
+        {
+            panic!("{err}");
+        }
+
         let mut result = Vec::new();
         let types_diff = schema_diff.types();
         let renamed_types: HashSet<(&str, &str)> = types_diff
@@ -578,7 +695,7 @@ impl<'a> MigrationStatement<'a> {
         ));
 
         // 3. INSERT INTO temp SELECT ... FROM current
-        let column_mappings: Vec<(Name, Name)> = next
+        let column_mappings: Vec<(Name, CopySource)> = next
             .columns
             .iter()
             .filter(|col| {
@@ -589,20 +706,25 @@ impl<'a> MigrationStatement<'a> {
             })
             .map(|col| {
                 let target_name = Name::from(&col.name[..]);
-                // Check if this column was renamed
-                let source_name = columns
+                let source = columns
                     .iter()
                     .find_map(|item| match item {
                         diff::Column::Alter {
                             previous: prev_col,
                             next: next_col,
+                        } if next_col.id == col.id && wraps_in_list(prev_col, next_col) => Some(
+                            CopySource::List(wrap_in_list(&prev_col.name, prev_col, next_col)),
+                        ),
+                        diff::Column::Alter {
+                            previous: prev_col,
+                            next: next_col,
                         } if next_col.id == col.id && prev_col.name != next_col.name => {
-                            Some(Name::from(&prev_col.name[..]))
+                            Some(CopySource::Column(Name::from(&prev_col.name[..])))
                         }
                         _ => None,
                     })
-                    .unwrap_or_else(|| Name::from(&col.name[..]));
-                (target_name, source_name)
+                    .unwrap_or_else(|| CopySource::Column(Name::from(&col.name[..])));
+                (target_name, source)
             })
             .collect();
 
@@ -924,7 +1046,62 @@ impl<'a> MigrationStatement<'a> {
         if defer_key_dependent {
             take_key_dependent_changes(&mut changes);
         }
+        if changes.new_ty.is_some() && wraps_in_list(current, next) {
+            Self::emit_wrap_in_list(
+                result,
+                schema.clone(),
+                current,
+                next,
+                &mut changes,
+                capability,
+            );
+        }
         Self::push_alter_column(result, schema, current, changes, capability);
+    }
+
+    /// Emits the DDL that turns each value of `current` into a one-element
+    /// list as `next` becomes a list column, taking from `changes` the type
+    /// change it makes.
+    ///
+    /// PostgreSQL converts the values in the type change itself. MySQL first
+    /// moves the column to text wide enough for any list, then stores each
+    /// value's JSON list in it, which the type change parses.
+    fn emit_wrap_in_list(
+        result: &mut Vec<Self>,
+        schema: Cow<'a, Schema>,
+        current: &Column,
+        next: &Column,
+        changes: &mut AlterColumnChanges,
+        capability: &Capability,
+    ) {
+        let list = wrap_in_list(&current.name, current, next);
+        match capability.sql {
+            Some(Dialect::Postgresql) => {
+                let new_ty = changes.new_ty.take().expect("list column type");
+                result.push(Self::new(
+                    Statement::alter_column_into_list(current, new_ty, list, capability),
+                    schema,
+                ));
+            }
+            Some(Dialect::Mysql | Dialect::MariaDb) => {
+                let as_text = AlterColumnChanges {
+                    new_ty: Some(Type::Custom("LONGTEXT".to_string())),
+                    ..AlterColumnChanges::default()
+                };
+                let table = Name::from(&schema.table(current.id.table).name);
+                result.push(Self::new(
+                    Statement::alter_column(current, as_text, capability),
+                    schema.clone(),
+                ));
+                result.push(Self::new(
+                    Statement::wrap_column_in_list(table, list),
+                    schema,
+                ));
+            }
+            Some(Dialect::Sqlite) | None => {
+                unreachable!("SQLite rebuilds the table to change a column type")
+            }
+        }
     }
 
     /// Emits `changes` to `current`, in one statement where the dialect

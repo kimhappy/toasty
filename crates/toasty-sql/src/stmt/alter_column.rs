@@ -1,4 +1,4 @@
-use crate::stmt::ColumnDef;
+use crate::stmt::{ColumnDef, WrapInList};
 
 use super::Statement;
 
@@ -18,10 +18,14 @@ pub struct AlterColumn {
 
     /// Changes to be made to the column.
     pub changes: AlterColumnChanges,
+
+    /// The values a column changing from a single value to a list takes,
+    /// where the dialect converts them as part of the type change.
+    pub into_list: Option<WrapInList>,
 }
 
 /// A statement to alter a column in a table.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AlterColumnChanges {
     /// New name for the column (if renaming).
     pub new_name: Option<String>,
@@ -124,6 +128,19 @@ impl AlterColumnChanges {
     }
 }
 
+impl AlterColumn {
+    fn new(column: &Column, changes: AlterColumnChanges, capability: &Capability) -> Self {
+        let mut column_def = ColumnDef::from_schema(column, &capability.storage_types, capability);
+        column_def.comment = column.comment.clone();
+        AlterColumn {
+            id: column.id,
+            column_def,
+            changes,
+            into_list: None,
+        }
+    }
+}
+
 impl Statement {
     /// Alters a column.
     ///
@@ -135,12 +152,24 @@ impl Statement {
         changes: AlterColumnChanges,
         capability: &Capability,
     ) -> Self {
-        let mut column_def = ColumnDef::from_schema(column, &capability.storage_types, capability);
-        column_def.comment = column.comment.clone();
+        AlterColumn::new(column, changes, capability).into()
+    }
+
+    /// Changes `column` from a single value to a list of values of type
+    /// `new_ty`, each value becoming `into_list`.
+    pub fn alter_column_into_list(
+        column: &Column,
+        new_ty: Type,
+        into_list: WrapInList,
+        capability: &Capability,
+    ) -> Self {
+        let changes = AlterColumnChanges {
+            new_ty: Some(new_ty),
+            ..AlterColumnChanges::default()
+        };
         AlterColumn {
-            id: column.id,
-            column_def,
-            changes,
+            into_list: Some(into_list),
+            ..AlterColumn::new(column, changes, capability)
         }
         .into()
     }

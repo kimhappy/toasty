@@ -151,6 +151,20 @@ Table "users" is missing
 Choosing the rename option generates an `ALTER TABLE ... RENAME` statement
 instead of a `DROP TABLE` followed by a `CREATE TABLE`.
 
+### Changing a field to or from a list
+
+When a field changes from a single value to a [`Vec`](./vec-scalar-fields.md)
+of the same type, such as `String` to `Vec<String>`, the migration turns
+each stored value into a one-element list. A NULL value of an `Option` field
+stays NULL if the new field is optional too, and becomes an empty list
+otherwise. PostgreSQL converts any element type. MySQL and SQLite store the
+list as JSON, so they convert only strings and integers.
+
+Changing a `Vec` field to a single value would drop every element but one,
+so `migrate generate` rejects it, along with a change to a list of a
+different type. Add a new field and move the data in your own migration
+instead.
+
 ## Applying migrations
 
 Run pending migrations against the database named by `--url` (or the

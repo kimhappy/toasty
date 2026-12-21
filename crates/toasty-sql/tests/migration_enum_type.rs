@@ -573,7 +573,10 @@ fn enum_scalar_to_array_is_column_change() {
             "tasks",
             vec![
                 make_column(0, 0, "id", Type::Integer(8)),
-                make_column(0, 1, "status", Type::list(Type::Enum(status))),
+                Column {
+                    ty: core_stmt::Type::List(Box::new(core_stmt::Type::String)),
+                    ..make_column(0, 1, "status", Type::list(Type::Enum(status)))
+                },
             ],
         )],
     };
@@ -585,9 +588,9 @@ fn enum_scalar_to_array_is_column_change() {
 
     // Same enum name on both sides, but the shape changed — column DDL must
     // be emitted (not swallowed by the variant-only guard).
-    assert!(
-        sql.iter().any(|s| s.contains("ALTER TABLE")),
-        "expected column-level DDL, got: {sql:?}"
+    assert_eq!(
+        sql,
+        [r#"ALTER TABLE "tasks" ALTER COLUMN "status" TYPE "status"[] USING ARRAY["status"];"#]
     );
 }
 

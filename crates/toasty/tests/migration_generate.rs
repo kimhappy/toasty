@@ -56,7 +56,7 @@ fn generate_returns_none_for_empty_diff() {
     let schema = users_schema();
     let hints = diff::RenameHints::new();
 
-    let generated = migration::generate(&Capability::SQLITE, &schema, &schema, &hints);
+    let generated = migration::generate(&Capability::SQLITE, &schema, &schema, &hints).unwrap();
 
     assert!(generated.is_none());
 }
@@ -67,7 +67,9 @@ fn generate_returns_migration_and_next_snapshot() {
     let next = users_schema();
     let hints = diff::RenameHints::new();
 
-    let generated = migration::generate(&Capability::SQLITE, &previous, &next, &hints).unwrap();
+    let generated = migration::generate(&Capability::SQLITE, &previous, &next, &hints)
+        .unwrap()
+        .unwrap();
 
     assert_eq!(generated.snapshot.schema.tables[0].name, "users");
     let db::Migration::Sql(sql) = generated.migration;
@@ -122,4 +124,49 @@ fn snapshot_round_trips_list_of_unconstrained_numeric() {
         snapshot.schema.tables[0].columns[0].storage_ty,
         db::Type::List(Box::new(db::Type::Numeric(None)))
     );
+}
+
+fn users_with_tags(ty: stmt::Type, storage_ty: db::Type) -> db::Schema {
+    let mut schema = users_schema();
+    let table = &mut schema.tables[0];
+    table.columns.push(db::Column {
+        id: db::ColumnId {
+            table: table.id,
+            index: 1,
+        },
+        name: "tags".to_string(),
+        comment: None,
+        ty,
+        storage_ty,
+        nullable: false,
+        primary_key: false,
+        auto_increment: false,
+        versionable: false,
+    });
+    schema
+}
+
+#[test]
+fn generate_rejects_turning_a_list_into_a_single_value() {
+    let list = users_with_tags(
+        stmt::Type::List(Box::new(stmt::Type::String)),
+        db::Type::List(Box::new(db::Type::Text)),
+    );
+    let single = users_with_tags(stmt::Type::String, db::Type::Text);
+    let hints = diff::RenameHints::new();
+
+    for capability in [
+        &Capability::SQLITE,
+        &Capability::POSTGRESQL,
+        &Capability::MYSQL,
+    ] {
+        let err = migration::generate(capability, &list, &single, &hints).unwrap_err();
+
+        assert!(err.is_unsupported_feature(), "{err}");
+        assert!(
+            err.to_string()
+                .contains("cannot migrate column `users.tags` from a list to a single value"),
+            "{err}"
+        );
+    }
 }

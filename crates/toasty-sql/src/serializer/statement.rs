@@ -6,7 +6,7 @@ use crate::{
 };
 use toasty_core::{
     schema::db,
-    stmt::{SourceTableId, Value},
+    stmt::{SourceTableId, Type, Value},
 };
 
 struct ColumnsWithConstraints<'a>(&'a stmt::CreateTable);
@@ -123,7 +123,9 @@ impl ToSql for &stmt::AlterColumn {
                 } => {
                     fmt!(&mut f, "ALTER TABLE " table_name " ALTER COLUMN " column_name " TYPE " ty);
 
-                    if let Some(intermediate_ty) =
+                    if let Some(into_list) = &self.into_list {
+                        fmt!(&mut f, " USING " into_list);
+                    } else if let Some(intermediate_ty) =
                         enum_change_intermediate_ty(&self.column_def.ty, ty)
                     {
                         fmt!(
@@ -301,6 +303,60 @@ impl ToSql for &stmt::CopyTable {
         let target_cols = Comma(self.columns.iter().map(|(target, _)| target));
         let source_cols = Comma(self.columns.iter().map(|(_, source)| source));
         fmt!(f, "INSERT INTO " self.target " (" target_cols ") SELECT " source_cols " FROM " self.source);
+    }
+}
+
+impl ToSql for &stmt::CopySource {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        match self {
+            stmt::CopySource::Column(name) => name.to_sql(f),
+            stmt::CopySource::List(list) => list.to_sql(f),
+        }
+    }
+}
+
+impl ToSql for &stmt::WrapInList {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        let column = &self.column;
+        let (open, close, empty) = match f.serializer.dialect {
+            Dialect::Postgresql => ("ARRAY[", "]", "'{}'"),
+            Dialect::Mysql | Dialect::MariaDb => ("JSON_ARRAY(", ")", "JSON_ARRAY()"),
+            Dialect::Sqlite => ("json_array(", ")", "json_array()"),
+        };
+        if let Some(on_null) = self.on_null {
+            let null = match on_null {
+                stmt::OnNull::Null => "NULL",
+                stmt::OnNull::EmptyList => empty,
+            };
+            fmt!(f, "CASE WHEN " column " IS NULL THEN " null " ELSE ");
+        }
+        fmt!(f, open);
+        // MySQL reads the value from a text column, so integers are cast back
+        // to become JSON numbers.
+        let cast = match (f.serializer.dialect, &self.element) {
+            (Dialect::Mysql | Dialect::MariaDb, Type::I8 | Type::I16 | Type::I32 | Type::I64) => {
+                Some("SIGNED")
+            }
+            (Dialect::Mysql | Dialect::MariaDb, Type::U8 | Type::U16 | Type::U32 | Type::U64) => {
+                Some("UNSIGNED")
+            }
+            _ => None,
+        };
+        match cast {
+            Some(cast) => fmt!(f, "CAST(" column " AS " cast ")"),
+            None => fmt!(f, column),
+        }
+        fmt!(f, close);
+        if self.on_null.is_some() {
+            fmt!(f, " END");
+        }
+    }
+}
+
+impl ToSql for &stmt::WrapColumnInList {
+    fn to_sql(self, f: &mut super::Formatter<'_>) {
+        let list = &self.list;
+        fmt!(f, "UPDATE " self.table " SET " list.column " = " list);
     }
 }
 
@@ -766,6 +822,7 @@ impl ToSql for &stmt::Statement {
             stmt::Statement::RenameType(stmt) => stmt.to_sql(f),
             stmt::Statement::SetColumnComment(stmt) => stmt.to_sql(f),
             stmt::Statement::SetTableComment(stmt) => stmt.to_sql(f),
+            stmt::Statement::WrapColumnInList(stmt) => stmt.to_sql(f),
             stmt::Statement::Delete(stmt) => stmt.to_sql(f),
             stmt::Statement::Insert(stmt) => stmt.to_sql(f),
             stmt::Statement::Query(stmt) => stmt.to_sql(f),

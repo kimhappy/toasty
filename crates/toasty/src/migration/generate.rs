@@ -1,4 +1,5 @@
 use crate::{
+    Result,
     db::Capability,
     schema::{db, diff},
 };
@@ -23,7 +24,9 @@ pub struct Generated {
 ///
 /// The migration SQL is rendered in the dialect named by `capability.sql`;
 /// no database connection is involved. Returns `None` when the schemas are
-/// equivalent after applying `rename_hints`.
+/// equivalent after applying `rename_hints`, and an error when a column
+/// change cannot carry the column's data over, such as turning a list into a
+/// single value.
 ///
 /// Table and column comments the target database cannot store are dropped
 /// from both schemas before diffing, so they neither produce a migration nor
@@ -33,7 +36,7 @@ pub fn generate(
     previous: &db::Schema,
     next: &db::Schema,
     rename_hints: &diff::RenameHints,
-) -> Option<Generated> {
+) -> Result<Option<Generated>> {
     let mut effective_previous = previous.clone();
     let mut effective_next = next.clone();
 
@@ -43,13 +46,13 @@ pub fn generate(
     let schema_diff = diff::Schema::from(&effective_previous, &effective_next, rename_hints);
 
     if schema_diff.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some(Generated {
-        migration: toasty_sql::generate_migration(&schema_diff, capability),
+    Ok(Some(Generated {
+        migration: toasty_sql::generate_migration(&schema_diff, capability)?,
         snapshot: Snapshot::new(effective_next),
-    })
+    }))
 }
 
 fn filter_unsupported_comments(schema: &mut db::Schema, capability: &Capability) {

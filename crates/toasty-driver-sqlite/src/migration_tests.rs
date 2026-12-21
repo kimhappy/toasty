@@ -1,5 +1,12 @@
 use crate::Connection;
-use toasty_core::{driver::Connection as _, schema::db::Migration};
+use toasty_core::{
+    driver::{Capability, Connection as _},
+    schema::{
+        db::{self, Migration},
+        diff,
+    },
+    stmt,
+};
 
 const SETUP: &str = "\
 CREATE TABLE \"users\" (\"id\" INTEGER NOT NULL, \"name\" TEXT NOT NULL, PRIMARY KEY (\"id\"));
@@ -87,4 +94,77 @@ CREATE TABLE \"tags\" (\"id\" INTEGER NOT NULL, PRIMARY KEY (\"id\"));
     );
     assert_eq!(conn.applied_migrations().await.unwrap().len(), 1);
     assert_eq!(query_i64(&conn, "PRAGMA foreign_keys"), 1);
+}
+
+fn users_with_tags(ty: stmt::Type, storage_ty: db::Type, nullable: bool) -> db::Schema {
+    let column = |index, name: &str, ty, storage_ty, nullable| db::Column {
+        id: db::ColumnId {
+            table: db::TableId(0),
+            index,
+        },
+        name: name.to_string(),
+        comment: None,
+        ty,
+        storage_ty,
+        nullable,
+        primary_key: index == 0,
+        auto_increment: false,
+        versionable: false,
+    };
+    let id = column(0, "id", stmt::Type::I64, db::Type::Integer(8), false);
+    db::Schema {
+        tables: vec![db::Table {
+            id: db::TableId(0),
+            name: "users".to_string(),
+            comment: None,
+            primary_key: db::PrimaryKey {
+                columns: vec![id.id],
+                index: db::IndexId {
+                    table: db::TableId(0),
+                    index: 0,
+                },
+            },
+            columns: vec![id, column(1, "tags", ty, storage_ty, nullable)],
+            indices: vec![],
+        }],
+    }
+}
+
+#[tokio::test]
+async fn single_values_become_one_element_lists() {
+    let mut conn = Connection::in_memory();
+    let setup = "\
+CREATE TABLE \"users\" (\"id\" INTEGER NOT NULL, \"tags\" TEXT, PRIMARY KEY (\"id\"));
+-- #[toasty::breakpoint]
+INSERT INTO \"users\" (\"id\", \"tags\") VALUES (1, 'rust'), (2, NULL), (3, '[\"x\"]');
+";
+    conn.apply_migration(1, "0001_setup.sql", &Migration::new_sql(setup.to_string()))
+        .await
+        .unwrap();
+
+    let previous = users_with_tags(stmt::Type::String, db::Type::Text, true);
+    let next = users_with_tags(
+        stmt::Type::List(Box::new(stmt::Type::String)),
+        db::Type::List(Box::new(db::Type::Text)),
+        false,
+    );
+    let hints = diff::RenameHints::new();
+    let migration = toasty_sql::generate_migration(
+        &diff::Schema::from(&previous, &next, &hints),
+        &Capability::SQLITE,
+    )
+    .unwrap();
+    conn.apply_migration(2, "0002_tags.sql", &migration)
+        .await
+        .unwrap();
+
+    let tags: Vec<String> = conn
+        .connection
+        .prepare("SELECT \"tags\" FROM \"users\" ORDER BY \"id\"")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(tags, ["[\"rust\"]", "[]", "[\"[\\\"x\\\"]\"]"]);
 }

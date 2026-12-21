@@ -307,7 +307,8 @@ six-step rebuild:
 2. `CREATE TABLE _toasty_new_<name>` with the target schema
 3. `INSERT INTO _toasty_new_<name> SELECT ... FROM <name>` (renames
    are tracked, so the column mapping uses the old names on the
-   source side)
+   source side, and a column that becomes a `Vec` copies each value
+   as `json_array(<value>)`)
 4. `DROP TABLE <name>`
 5. `ALTER TABLE _toasty_new_<name> RENAME TO <name>`
 6. `PRAGMA foreign_keys = ON`
