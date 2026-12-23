@@ -575,6 +575,7 @@ impl<'a> MigrationStatement<'a> {
             if needs_recreation {
                 Self::emit_table_recreation(
                     &mut result,
+                    schema_diff,
                     schema,
                     previous,
                     next,
@@ -754,6 +755,7 @@ impl<'a> MigrationStatement<'a> {
 
     fn emit_table_recreation(
         result: &mut Vec<Self>,
+        schema_diff: &'a diff::Schema<'a>,
         schema: Cow<'a, Schema>,
         previous: &Table,
         next: &Table,
@@ -770,14 +772,8 @@ impl<'a> MigrationStatement<'a> {
         ));
 
         // 2. CREATE TABLE temp with new schema
-        let temp_schema = {
-            let mut s = schema.as_ref().clone();
-            let t = s.table_mut(next.id);
-            t.name = temp_name.clone();
-            t.columns = next.columns.clone();
-            t.primary_key = next.primary_key.clone();
-            s
-        };
+        let mut temp_schema = schema_diff.next().clone();
+        temp_schema.table_mut(next.id).name.clone_from(&temp_name);
         result.push(Self::new(
             Statement::create_table(next, capability),
             Cow::Owned(temp_schema),

@@ -756,6 +756,48 @@ fn alter_column_rename_only_sqlite() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn rebuild_table_at_a_new_position_sqlite() {
+    // `accounts` takes the position `users` had, past the end of the previous
+    // schema.
+    let users = |table_id, email_nullable| {
+        let mut email = make_column(table_id, 1, "email", Type::Text);
+        email.nullable = email_nullable;
+        let id = make_column(table_id, 0, "id", Type::Integer(8));
+        make_table(table_id, "users", vec![id, email])
+    };
+    let accounts = make_table(
+        0,
+        "accounts",
+        vec![make_column(0, 0, "id", Type::Integer(8))],
+    );
+
+    let from = Schema {
+        tables: vec![users(0, true)],
+    };
+    let to = Schema {
+        tables: vec![accounts, users(1, false)],
+    };
+
+    let hints = diff::RenameHints::new();
+    let diff = diff::Schema::from(&from, &to, &hints);
+    let stmts = MigrationStatement::from_diff(&diff, &Capability::SQLITE);
+    let sql = serialize_migration(&stmts, "sqlite");
+
+    assert_eq!(
+        sql,
+        vec![
+            "PRAGMA foreign_keys = OFF;",
+            "CREATE TABLE \"_toasty_new_users\" (\n    \"id\" INTEGER NOT NULL,\n    \"email\" TEXT NOT NULL,\n    PRIMARY KEY (\"id\")\n);",
+            "INSERT INTO \"_toasty_new_users\" (\"id\", \"email\") SELECT \"id\", \"email\" FROM \"users\";",
+            "DROP TABLE \"users\";",
+            "ALTER TABLE \"_toasty_new_users\" RENAME TO \"users\";",
+            "PRAGMA foreign_keys = ON;",
+            "CREATE TABLE \"accounts\" (\n    \"id\" INTEGER NOT NULL,\n    PRIMARY KEY (\"id\")\n);",
+        ]
+    );
+}
+
+#[test]
 fn alter_column_change_nullability_sqlite() {
     // email: nullable → not null requires table recreation
     let mut email = make_column(0, 1, "email", Type::Text);
